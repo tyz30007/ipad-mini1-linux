@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.13)
+set(PICO_BOARD pico)
+include(pico-sdk/pico_sdk_init.cmake)
+project(p105_store_test C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+pico_sdk_init()
+
+add_executable(store_test store_test.c sha256.c)
+target_compile_options(store_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(store_test pico_stdlib pico_bootrom hardware_flash)
+pico_enable_stdio_usb(store_test 1)
+pico_enable_stdio_uart(store_test 0)

@@ -1,0 +1,70 @@
+#!/bin/busybox sh
+# Production loader: attach the UBI root READ-ONLY, load the real kernel from
+# /boot on it and kexec it.  No USB, no shell.  On any failure: say so on the
+# screen, wait 5 minutes, power off.  (Debug build: stage4/loader-init.)
+#
+# The loader's own log dies with the kexec, so it leaves a marker on the real
+# kernel's command line instead.  Dotted names: the kernel takes them for an
+# unknown module's parameters, so it neither warns about them nor puts them in
+# init's environment, and they can still be read in /proc/cmdline:
+#   p105_loader.id=<build id>      which loader build did the hand-over
+#   p105_loader.t=start:..,ubi:..,mounted:..,load:..
+#                                  this loader's uptime (s) at each step, up to
+#                                  the start of kexec -l
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mkdir -p /proc /sys /dev /mnt /tmp
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+mount -t tmpfs tmp /tmp
+up() { read u _ < /proc/uptime; echo "$u"; }
+T_START=$(up)
+ID=$(cat /etc/p105-loader-id 2>/dev/null)
+[ -n "$ID" ] || ID=unknown
+log() { echo "LOADER: $*" > /dev/kmsg; echo "loader: $*" > /dev/tty0 2>/dev/null; }
+fail() {
+    log "FAILED: $*"
+    echo "" > /dev/tty0
+    echo "  Linux could not be started from the iPad's storage." > /dev/tty0
+    echo "  Nothing was written.  Start it from the PC instead" > /dev/tty0
+    echo "  (./cascadia a5 flash with the UBI bundle)." > /dev/tty0
+    echo "  This iPad powers off in 5 minutes." > /dev/tty0
+    sleep 300
+    poweroff -f
+}
+log "starting Linux from the iPad's storage ($ID)"
+
+F=/sys/module/apple_ftl/parameters
+P=/sys/module/apple_ppn/parameters
+echo 0 > $P/hold_probe
+echo 31200000.ppn > /sys/bus/platform/drivers/apple-ppn/bind || fail "NAND controller bind"
+echo ftl > $F/mtd_area
+echo 1 > $F/mtd_slc
+echo 0 > $F/mtd_write
+echo 1 > $F/mtd || fail "NAND map"
+ubiattach -p /dev/mtd0 > /tmp/ubiattach.log 2>&1 || fail "ubiattach: $(tail -1 /tmp/ubiattach.log)"
+T_UBI=$(up)
+mount -t ubifs -o ro ubi0:rootfs /mnt || fail "mounting ubi0:rootfs"
+T_MNT=$(up)
+
+B=/mnt/boot
+for f in zImage p105.dtb cmdline; do
+    [ -f $B/$f ] || fail "no /boot/$f on ubi0:rootfs"
+done
+initrd=""
+[ -f $B/overlay.cpio ] && initrd="--initrd=$B/overlay.cpio"
+T_LOAD=$(up)
+MARK="p105_loader.id=$ID p105_loader.t=start:$T_START,ubi:$T_UBI,mounted:$T_MNT,load:$T_LOAD"
+# kexec -l must finish before anything below detaches the storage.
+kexec -l $B/zImage --dtb=$B/p105.dtb $initrd --command-line="$(cat $B/cmdline) $MARK" > /tmp/kexec.log 2>&1 \
+    || fail "kexec -l: $(tail -1 /tmp/kexec.log)"
+[ "$(cat /sys/kernel/kexec_loaded)" = 1 ] || fail "kexec_loaded is not 1"
+log "real kernel loaded; handing over"
+umount /mnt || fail "umount"
+ubidetach -p /dev/mtd0 || fail "ubidetach"
+echo 0 > $F/mtd || fail "NAND unmap"
+echo 31200000.ppn > /sys/bus/platform/drivers/apple-ppn/unbind || fail "NAND controller unbind"
+sync
+kexec -e
+fail "kexec -e returned"

@@ -1,0 +1,123 @@
+#!/bin/sh
+# p105-menu -- Touch system menu for Cascadia labwc.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+killall fuzzel 2>/dev/null && exit 0
+killall -USR1 wvkbd-mobintl 2>/dev/null || true
+
+BL=/sys/class/backlight/apple-pmu-wled
+BG_STATE=/etc/cascadia/theme/wallpaper
+
+pick() {
+    prompt=$1; shift
+    printf '%s\n' "$@" | fuzzel --dmenu --minimal-lines --lines 11 --width 26 --prompt "$prompt  "
+}
+
+set_wallpaper() {
+    img=$1
+    mkdir -p /etc/cascadia/theme
+    printf '%s\n' "$img" > "$BG_STATE"
+    killall swaybg 2>/dev/null || true
+    if [ "$img" = "solid" ]; then
+        setsid swaybg -c '#1a1b26' >/dev/null 2>&1 </dev/null &
+    elif [ -f "$img" ]; then
+        setsid swaybg -i "$img" -m fill >/dev/null 2>&1 </dev/null &
+    fi
+}
+
+has_s2idle=0
+grep -qw freeze /sys/power/state 2>/dev/null && has_s2idle=1
+
+items="Apps
+Terminal
+Files
+Keyboard
+Theme
+Wallpaper
+Wi-Fi
+Bluetooth
+Brightness
+System Info
+Power ▸"
+
+choice=$(printf '%s\n' "$items" | fuzzel --dmenu --minimal-lines --lines 11 --width 26 --prompt "✦ Menu  ") || exit 0
+
+case "$choice" in
+    Apps)
+        exec fuzzel
+        ;;
+    Terminal)
+        setsid foot >/dev/null 2>&1 </dev/null &
+        ;;
+    Files)
+        setsid pcmanfm >/dev/null 2>&1 </dev/null &
+        ;;
+    Keyboard)
+        exec kbd-toggle
+        ;;
+    Theme)
+        exec p105-theme menu
+        ;;
+    Wallpaper)
+        w=$(pick "Wallpaper" "Cascadia Stars" "Solid Dark") || exit 0
+        case "$w" in
+            "Cascadia Stars")  set_wallpaper /usr/share/backgrounds/cascadia/stars.png ;;
+            "Solid Dark")      set_wallpaper solid ;;
+        esac
+        ;;
+    Wi-Fi)
+        exec wifi-menu
+        ;;
+    Bluetooth)
+        exec bt-menu
+        ;;
+    Brightness)
+        b=$(pick "Brightness" "100%" "75%" "50%" "25%" "10%") || exit 0
+        case "$b" in
+            100%) v=2047 ;;
+            75%)  v=1634 ;;
+            50%)  v=1280 ;;
+            25%)  v=896 ;;
+            10%)  v=640 ;;
+            *)    exit 0 ;;
+        esac
+        echo 0 > "$BL/bl_power" 2>/dev/null || true
+        echo "$v" > "$BL/brightness" 2>/dev/null || true
+        ;;
+    "Power ▸")
+        if [ "$has_s2idle" = 1 ]; then
+            p=$(pick "Power" "Standby (Screen Off)" "Suspend (s2idle)" "Log out" "Power Off") || exit 0
+        else
+            p=$(pick "Power" "Standby (Screen Off)" "Log out" "Power Off") || exit 0
+        fi
+        case "$p" in
+            "Standby (Screen Off)")
+                exec p105-standby now
+                ;;
+            "Suspend (s2idle)")
+                exec p105-standby suspend
+                ;;
+            "Log out")
+                c=$(pick "Exit desktop to console?" "Cancel" "Log out") || exit 0
+                [ "$c" = "Log out" ] && killall labwc
+                ;;
+            "Power Off")
+                c=$(pick "Power off iPad?" "Cancel" "Power Off") || exit 0
+                [ "$c" = "Power Off" ] && poweroff
+                ;;
+        esac
+        ;;
+    "System Info")
+        info=$(printf 'Kernel: %s\nUptime: %s\nMemory: %s\nSwap: %s\nBattery: %s%% (%s)\nTheme: %s\nOK' \
+            "$(uname -r) $(uname -v | awk '{print $1}')" \
+            "$(uptime | sed 's/^ *//; s/,.*//')" \
+            "$(free -m | awk '/Mem:/ {print $3 " / " $2 " MiB (avail " $7 ")"}')" \
+            "$(free -m | awk '/Swap:/ {print $3 " / " $2 " MiB"}')" \
+            "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo '?')" \
+            "$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo '?')" \
+            "$(p105-theme current 2>/dev/null || echo '?')")
+        printf '%s\n' "$info" | fuzzel --dmenu --minimal-lines --lines 8 --width 36 --prompt "System  " >/dev/null 2>&1 || true
+        ;;
+esac

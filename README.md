@@ -1,0 +1,41 @@
+# iPad mini 1 (`P105AP` / `S5L8942X`) Standalone Linux Extras & Benchmarks
+
+> **Note for new users:** This repository contains **optional, advanced tooling for dedicated Linux-only iPad mini 1 units** (erases iOS in favor of a UBIFS NAND root, booted via a Raspberry Pi Pico checkm8 dongle or PC).  
+> If you want to keep iOS intact and try Linux safely without erasing NAND or using extra hardware, start with upstream **[rzxvx/Project-Cascadia](https://github.com/rzxvx/Project-Cascadia)**.
+
+All **iOS-safe, general-purpose improvements** from this work have been submitted upstream as independent pull requests against `rzxvx/Project-Cascadia`:
+
+- **[PR #92](https://github.com/rzxvx/Project-Cascadia/pull/92)** — `a5 dts`: Enable L2C-310 hardware prefetch on P105 (**2.20×** DRAM read, **1.70×** `memcpy`, **−26%** SGX texture upload)
+- **[PR #93](https://github.com/rzxvx/Project-Cascadia/pull/93)** — `a5`: LZ4 `zram0` swap, `CONFIG_PREEMPT` + `HZ=250`, and gated NFS-only `p105-stage2` hooks
+- **[PR #94](https://github.com/rzxvx/Project-Cascadia/pull/94)** — `a5`: `s2idle` suspend/resume (ported from `OrchardLinux/linux#161`), `p105-standby`, and idle auto-dim/blank
+- **[PR #95](https://github.com/rzxvx/Project-Cascadia/pull/95)** — `a5 desktop`: Zero-fork C `autorotate`, Home button `uinput` (`XF86HomePage`), bottom-edge swipe-up OSK, and zero-dependency Wayland `zwp_input_method_v2` auto-OSK (`osk-auto.c`)
+
+---
+
+## What's in This Repo
+
+| Directory | Contents |
+|---|---|
+| [`docs/performance-evaluation.md`](docs/performance-evaluation.md) | Full CPU, SGX543MP2 GPU, RAM/cache, ZRAM, and Apple PPN NAND/UBIFS benchmark methodology and verified before/after results (`docs/p105-bench.c` included). |
+| [`patches/apple_mtd-perf.patch`](patches/apple_mtd-perf.patch) | Lazy read-only bad-block scan (~8 s faster kexec loader attach) + 4-slot (64 KiB) zero-copy LRU page read cache for `apple_mtd.c` (**4.7×–8.3× faster UBIFS cold reads**, bitflip-safe, invalidated on write/erase). |
+| [`stage4-scripts/`](stage4-scripts/) | Slim kexec loader (`loader-build-slim.sh`, 4.7 MiB XZ), trimmed real kernel (`realslim-build.sh`, 8.6 MiB XZ), and automated end-to-end boot timing harness (`loader-prod-test.sh`). |
+| [`pico-boot/`](pico-boot/) | Raspberry Pi Pico (`RP2040`, 16 MiB flash) flash-store packager (`pico-store.py`) and verification tests for packing `iBSS`, `iBEC`, and `loader-boot-slim` into a `5.1 MiB` UF2 at flash `+1 MiB`. |
+| [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly 8-theme `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme`, `p105-menu`, `p105-osk-auto.c` and XBM titlebar buttons). |
+
+---
+
+## Headline Verified Results (`iPad2,5` / `P105AP`)
+
+| Metric | Baseline | Optimized (`#34 SMP PREEMPT` + `loader-boot-slim`) | Gain |
+|---|---:|---:|---:|
+| **UBIFS cold read (`libgallium` 16.9 MiB ELF)** | 2.38 MiB/s (`7.11 s`) | **19.75 MiB/s (`0.86 s`)** | **8.30× faster** |
+| **UBIFS cold read (`/boot/zImage` 8.6 MiB XZ)** | 1.74 MiB/s (`4.93 s`) | **8.69 MiB/s (`0.99 s`)** | **4.99× faster** |
+| **Cold small-file read (200× 4 KiB `.so`)** | 37.0 files/s (`5.40 s`) | **143.3 files/s (`1.40 s`)** | **3.87× faster** |
+| **DRAM sequential read (16 MiB)** | 407.7 MiB/s | **896.6 MiB/s** | **2.20× faster** |
+| **DRAM `memcpy` (16 MiB)** | 320.2 MiB/s | **544.9 MiB/s** | **1.70× faster** |
+| **SGX543MP2 `1024×1024` texture upload+draw** | 93.2 ms | **69.0 ms** | **−26%** |
+| **ZRAM swap (`zstd` → `lz4`)** | 12.3 / 32.2 MiB/s | **33.9 / 62.3 MiB/s** | **2.76× / 1.93×** |
+| **Full cold boot (`sent → SSH` + `labwc`)** | 40.4 s | **24.7 s** | **−15.7 s** |
+| **Idle desktop load average** | 0.56 | **~0.01–0.05** | **~10× lower** |
+
+See [`docs/performance-evaluation.md`](docs/performance-evaluation.md) for the complete breakdown.

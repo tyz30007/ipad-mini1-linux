@@ -1,0 +1,272 @@
+#!/bin/sh
+# p105-theme -- live live theme switcher for labwc + waybar + fuzzel + foot + wvkbd.
+#
+#   p105-theme [NAME]    apply theme (tokyo-night, catppuccin, gruvbox, nord,
+#                           rose-pine, kanagawa, everforest, matte-black)
+#   p105-theme menu      pick a theme from fuzzel
+#   p105-theme current   print active theme name
+#   p105-theme list      list available themes
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+STATE_DIR=/etc/cascadia/theme
+THEME_DIR=/usr/share/themes/P105/openbox-3
+THEMES="tokyo-night catppuccin gruvbox nord rose-pine kanagawa everforest matte-black"
+
+mkdir -p "$STATE_DIR" "$THEME_DIR" /root/.config/foot /etc/xdg/waybar-cascadia /etc/xdg/fuzzel
+
+palette() {
+    # Sets: BG BG_ALT BG_DIM FG FG_DIM ACCENT ACCENT2 BORDER
+    #       C0..C7 (normal) B0..B7 (bright)
+    case "$1" in
+        tokyo-night)
+            BG=1a1b26; BG_ALT=24283b; BG_DIM=13141c; FG=c0caf5; FG_DIM=565f89
+            ACCENT=7aa2f7; ACCENT2=bb9af7; BORDER=7aa2f7
+            C0=15161e; C1=f7768e; C2=9ece6a; C3=e0af68; C4=7aa2f7; C5=bb9af7; C6=7dcfff; C7=a9b1d6
+            B0=414868; B1=f7768e; B2=9ece6a; B3=e0af68; B4=7aa2f7; B5=bb9af7; B6=7dcfff; B7=c0caf5
+            ;;
+        catppuccin)
+            BG=1e1e2e; BG_ALT=313244; BG_DIM=181825; FG=cdd6f4; FG_DIM=6c7086
+            ACCENT=89b4fa; ACCENT2=cba6f7; BORDER=89b4fa
+            C0=45475a; C1=f38ba8; C2=a6e3a1; C3=f9e2af; C4=89b4fa; C5=f5c2e7; C6=94e2d5; C7=bac2de
+            B0=585b70; B1=f38ba8; B2=a6e3a1; B3=f9e2af; B4=89b4fa; B5=f5c2e7; B6=94e2d5; B7=a6adc8
+            ;;
+        gruvbox)
+            BG=282828; BG_ALT=3c3836; BG_DIM=1d2021; FG=ebdbb2; FG_DIM=928374
+            ACCENT=fabd2f; ACCENT2=fe8019; BORDER=d79921
+            C0=282828; C1=cc241d; C2=98971a; C3=d79921; C4=458588; C5=b16286; C6=689d6a; C7=a89984
+            B0=928374; B1=fb4934; B2=b8bb26; B3=fabd2f; B4=83a598; B5=d3869b; B6=8ec07c; B7=ebdbb2
+            ;;
+        nord)
+            BG=2e3440; BG_ALT=3b4252; BG_DIM=242933; FG=eceff4; FG_DIM=616e88
+            ACCENT=88c0d0; ACCENT2=81a1c1; BORDER=88c0d0
+            C0=3b4252; C1=bf616a; C2=a3be8c; C3=ebcb8b; C4=81a1c1; C5=b48ead; C6=88c0d0; C7=e5e9f0
+            B0=4c566a; B1=bf616a; B2=a3be8c; B3=ebcb8b; B4=81a1c1; B5=b48ead; B6=8fbcbb; B7=eceff4
+            ;;
+        rose-pine)
+            BG=191724; BG_ALT=26233a; BG_DIM=13111c; FG=e0def4; FG_DIM=6e6a86
+            ACCENT=c4a7e7; ACCENT2=ebbcba; BORDER=c4a7e7
+            C0=26233a; C1=eb6f92; C2=31748f; C3=f6c177; C4=9ccfd8; C5=c4a7e7; C6=ebbcba; C7=e0def4
+            B0=6e6a86; B1=eb6f92; B2=31748f; B3=f6c177; B4=9ccfd8; B5=c4a7e7; B6=ebbcba; B7=e0def4
+            ;;
+        kanagawa)
+            BG=1f1f28; BG_ALT=2a2a37; BG_DIM=16161d; FG=dcd7ba; FG_DIM=727169
+            ACCENT=7e9cd8; ACCENT2=957fb8; BORDER=7e9cd8
+            C0=16161d; C1=c34043; C2=76946a; C3=c0a36e; C4=7e9cd8; C5=957fb8; C6=6a9589; C7=c8c093
+            B0=727169; B1=e82424; B2=98bb6c; B3=e6c384; B4=7fb4ca; B5=938aa9; B6=7aa89f; B7=dcd7ba
+            ;;
+        everforest)
+            BG=2d353b; BG_ALT=343f44; BG_DIM=232a2e; FG=d3c6aa; FG_DIM=859289
+            ACCENT=a7c080; ACCENT2=83c092; BORDER=a7c080
+            C0=475258; C1=e67e80; C2=a7c080; C3=dbbc7f; C4=7fbbb3; C5=d699b6; C6=83c092; C7=d3c6aa
+            B0=475258; B1=e67e80; B2=a7c080; B3=dbbc7f; B4=7fbbb3; B5=d699b6; B6=83c092; B7=d3c6aa
+            ;;
+        matte-black)
+            BG=121212; BG_ALT=1e1e1e; BG_DIM=0a0a0a; FG=eaeaea; FG_DIM=707070
+            ACCENT=e68e0d; ACCENT2=d35f5f; BORDER=e68e0d
+            C0=333333; C1=d35f5f; C2=ffc107; C3=b91c1c; C4=e68e0d; C5=b91c1c; C6=bebebe; C7=bebebe
+            B0=8a8a8d; B1=b91c1c; B2=ffc107; B3=b90a0a; B4=f59e0b; B5=b91c1c; B6=eaeaea; B7=ffffff
+            ;;
+        *)
+            echo "p105-theme: unknown theme '$1' (choose: $THEMES)" >&2
+            exit 2
+            ;;
+    esac
+}
+
+apply_theme() {
+    name=$1
+    palette "$name"
+    printf '%s\n' "$name" > "$STATE_DIR/theme"
+
+    # 1. labwc theme (touch-friendly style, touch-friendly 30x30 titlebar buttons)
+    cat > "$THEME_DIR/themerc" <<EOF
+# P105 ($name) for Cascadia labwc
+border.width: 2
+window.active.border.color: #$BORDER
+window.inactive.border.color: #595959aa
+window.active.title.bg: Solid
+window.active.title.bg.color: #$BG_ALT
+window.inactive.title.bg: Solid
+window.inactive.title.bg.color: #$BG_DIM
+window.active.label.text.color: #$FG
+window.inactive.label.text.color: #$FG_DIM
+window.label.text.justify: Center
+window.button.width: 32
+window.button.height: 32
+window.button.spacing: 4
+window.active.button.unpressed.image.color: #$FG
+window.inactive.button.unpressed.image.color: #$FG_DIM
+window.button.hover.bg.color: #${ACCENT}44
+window.button.hover.bg.corner-radius: 6
+menu.items.bg.color: #$BG
+menu.items.text.color: #$FG
+menu.items.active.bg.color: #$BG_ALT
+menu.items.active.text.color: #$ACCENT
+menu.border.color: #$BORDER
+menu.border.width: 2
+osd.bg.color: #$BG
+osd.label.text.color: #$FG
+osd.border.color: #$BORDER
+osd.border.width: 2
+EOF
+
+    # 2. Waybar translucent glass CSS (touch-friendly 58px bar)
+    cat > /etc/xdg/waybar-cascadia/style.css <<EOF
+* {
+    font-family: "DejaVu Sans", "Font Awesome 6 Free";
+    font-size: 17px;
+    min-height: 0;
+    border: none;
+    border-radius: 0;
+}
+window#waybar {
+    background: alpha(#$BG, 0.90);
+    color: #$FG;
+    border-bottom: 2px solid alpha(#$BORDER, 0.60);
+}
+button { padding: 0 14px; color: #$FG; background: transparent; }
+#custom-menu {
+    padding: 0 18px;
+    font-size: 24px;
+    font-weight: bold;
+    color: #$ACCENT;
+}
+#custom-apps, #custom-kbd, #custom-rotate { padding: 0 16px; font-size: 21px; color: #$FG; }
+#taskbar button {
+    padding: 4px 14px;
+    margin: 6px 3px;
+    border-radius: 9px;
+    font-size: 16px;
+    color: #$FG_DIM;
+}
+#taskbar button.active {
+    background: alpha(#$ACCENT, 0.24);
+    color: #$FG;
+    border-bottom: 2px solid #$ACCENT;
+}
+#network, #bluetooth { padding: 0 13px; font-size: 19px; color: #$ACCENT; }
+#network.disconnected, #network.disabled, #network.linked,
+#bluetooth.off, #bluetooth.disabled, #bluetooth.no-controller { color: #$FG_DIM; }
+#battery { padding: 0 12px; font-size: 17px; color: #$C2; }
+#battery.warning { color: #$C3; }
+#battery.critical { color: #$C1; }
+#clock { padding: 0 14px; font-size: 18px; font-weight: bold; color: #$FG; }
+EOF
+
+    # 3. Fuzzel touch launcher & menu styling (anchored cleanly below 58px top bar)
+    cat > /etc/xdg/fuzzel/fuzzel.ini <<EOF
+[main]
+dpi-aware=no
+filter-desktop=yes
+font=DejaVu Sans:size=16
+prompt="  "
+icon-theme=Adwaita
+icons-enabled=yes
+terminal=foot
+lines=8
+width=26
+horizontal-pad=22
+vertical-pad=16
+inner-pad=8
+line-height=46px
+image-size-ratio=0.8
+layer=top
+anchor=top
+y-margin=16
+
+[colors]
+background=${BG}f2
+text=${FG}ff
+prompt=${ACCENT}ff
+input=${FG}ff
+match=${ACCENT}ff
+selection=${BG_ALT}ff
+selection-text=${FG}ff
+selection-match=${ACCENT2}ff
+border=${BORDER}cc
+
+[border]
+width=2
+radius=14
+selection-radius=8
+EOF
+
+    # 4. Foot terminal theme config (pad 14x14, 10k scrollback, theme palette)
+    cat > /root/.config/foot/foot.ini <<EOF
+[main]
+term=xterm-256color
+font=DejaVu Sans Mono:size=12
+pad=14x14
+dpi-aware=no
+
+[scrollback]
+lines=10000
+multiplier=5.0
+
+[cursor]
+style=block
+blink=no
+
+[colors]
+background=$BG
+foreground=$FG
+regular0=$C0
+regular1=$C1
+regular2=$C2
+regular3=$C3
+regular4=$C4
+regular5=$C5
+regular6=$C6
+regular7=$C7
+bright0=$B0
+bright1=$B1
+bright2=$B2
+bright3=$B3
+bright4=$B4
+bright5=$B5
+bright6=$B6
+bright7=$B7
+selection-foreground=$BG
+selection-background=$ACCENT
+EOF
+
+    # 5. wvkbd themed arguments (read by labwc autostart and kbd-toggle)
+    printf '%s\n' "--bg $BG --fg $BG_ALT --fg-sp $BG_DIM --press $ACCENT --press-sp $ACCENT2 --text $FG --text-sp $ACCENT -R 7 -H 300 -L 220" \
+        > "$STATE_DIR/wvkbd.args"
+
+    # 6. Live reload if labwc is running
+    if pidof labwc >/dev/null 2>&1; then
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
+        export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+        LABWC=$(pidof labwc | awk '{print $1}')
+        LABWC_PID="$LABWC" labwc --reconfigure >/dev/null 2>&1 || kill -HUP "$LABWC" 2>/dev/null || true
+        pkill -CONT -x waybar 2>/dev/null || true
+        pkill -x waybar 2>/dev/null || true
+        pkill -x wvkbd-mobintl 2>/dev/null || true
+        sleep 0.2
+        DBUS=$(tr '\0' '\n' < "/proc/$LABWC/environ" 2>/dev/null | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n1 || true)
+        setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" NO_AT_BRIDGE=1 \
+            ${DBUS:+"$DBUS"} waybar -c /etc/xdg/waybar-cascadia/config.jsonc -s /etc/xdg/waybar-cascadia/style.css \
+            >/tmp/waybar.log 2>&1 </dev/null &
+        # shellcheck disable=SC2046
+        setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+            wvkbd-mobintl --hidden $(cat "$STATE_DIR/wvkbd.args") >/tmp/wvkbd.log 2>&1 </dev/null &
+    fi
+    echo "p105-theme: applied $name"
+}
+
+case "${1:-current}" in
+    current) cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night" ;;
+    list)    printf '%s\n' $THEMES ;;
+    menu)
+        cur=$(cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night")
+        pkill -x fuzzel 2>/dev/null || true
+        choice=$(for t in $THEMES; do
+            if [ "$t" = "$cur" ]; then echo "$t  (active)"; else echo "$t"; fi
+        done | fuzzel --dmenu --lines 8 --width 24 --prompt "Theme  ") || exit 0
+        choice=${choice%% *}
+        [ -n "$choice" ] && apply_theme "$choice"
+        ;;
+    *) apply_theme "$1" ;;
+esac
