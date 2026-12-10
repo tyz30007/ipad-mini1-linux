@@ -20,16 +20,22 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 | [`patches/apple_mtd-perf.patch`](patches/apple_mtd-perf.patch) | Lazy read-only bad-block scan (~8 s faster kexec loader attach) + 4-slot (64 KiB) zero-copy LRU page read cache for `apple_mtd.c` (**4.7×–8.3× faster UBIFS cold reads**, bitflip-safe, invalidated on write/erase). |
 | [`stage4-scripts/`](stage4-scripts/) | Slim kexec loader (`loader-build-slim.sh`, 4.7 MiB XZ), trimmed real kernel (`realslim-build.sh`, 8.6 MiB XZ), and automated end-to-end boot timing harness (`loader-prod-test.sh`). |
 | [`pico-boot/`](pico-boot/) | Raspberry Pi Pico (`RP2040`, 16 MiB flash) flash-store packager (`pico-store.py`) and verification tests for packing `iBSS`, `iBEC`, and `loader-boot-slim` into a `5.1 MiB` UF2 at flash `+1 MiB`. |
-| [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly 8-theme `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme`, `p105-menu`, `p105-osk-auto.c`, `p105-taskmgr.c`, `p105-taskmgr-ui`, and XBM titlebar buttons). |
+| [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme` with Omarchy `colors.toml` support, `p105-sync`, `p105-menu`, `p105-osk-auto.c`, `p105-taskmgr.c`, `p105-taskmgr-ui`, and XBM titlebar buttons). |
+
+### Omarchy `colors.toml` Themes & Host Sync (`p105-theme` + `p105-sync`)
+
+- **`labwc-touch-ui/p105-theme`** parses standard Omarchy `colors.toml` palettes (both semantic keys and classic `color0`–`color15`) from `/etc/cascadia/theme/themes/<slug>/colors.toml` or a direct path, falling back to 8 built-in themes. Includes `install` and `wallpaper` subcommands for live updates.
+- **`labwc-touch-ui/p105-sync`** runs on a Linux/Omarchy laptop over USB-ECM or Wi-Fi SSH (`root@10.55.0.2` by default) to mirror the active Omarchy theme (`p105-sync theme`), bulk-sync all Omarchy palettes (`p105-sync themes`), downscale and apply the active wallpaper (`p105-sync wallpaper`), push files to `/root/Downloads` (`p105-sync push`), or query iPad status (`p105-sync status`).
 
 ### Touch Task Manager & Memory-Pressure Watchdog (`p105-taskmgr`)
 
 `labwc-touch-ui/p105-taskmgr.c` (inspired by [`avillagran/omarchy-task-manager`](https://github.com/avillagran/omarchy-task-manager)) is a zero-dependency POSIX/Linux C daemon (~250 KiB RSS, ~0% idle CPU) paired with a touch `fuzzel` UI (`p105-taskmgr-ui`) for the iPad mini 1's 477 MiB RAM budget:
 
-- **Focus-aware Wayland tracking:** Speaks raw `zwlr_foreign_toplevel_manager_v1` (no `libwayland`) so the active app is never auto-frozen and tapping a paused app in Waybar's taskbar automatically resumes it.
+- **Focus-aware Wayland tracking:** Speaks raw `zwlr_foreign_toplevel_manager_v1` (no `libwayland`) so the active app is never auto-frozen and tapping/unminimizing a paused app in Waybar's taskbar automatically resumes it.
 - **Process-family freeze/resume:** Uses `pidfd_open` + `pidfd_send_signal` (verified against `/proc/<pid>/stat` starttime to prevent PID-reuse races) to freeze whole app process trees so idle pages compress cleanly into LZ4 `zram0`.
 - **Automatic memory-pressure watchdog:** Auto-freezes the largest unfocused user app under sustained RAM pressure, auto-resumes one by one after 10 s of healthy RAM, and kills only as a last resort when both RAM and swap are nearly exhausted.
-- **Event-driven Waybar status:** Updates `#custom-taskmgr` via `SIGRTMIN+9` only when state changes (zero idle polling).
+- **Optional auto-freeze on minimize & screen blank (`p105-taskmgr freeze-idle on|off`):** Opt-in mode (also toggleable from `p105-taskmgr-ui`) that freezes apps 3 s after all of their windows are minimized (e.g. Home-button iconify) and freezes user apps when the backlight blanks (`bl_power != 0`), thawing them automatically on unminimize/unblank without disturbing manual or RAM-pressure pauses.
+- **Event-driven Waybar status:** Updates `#custom-taskmgr` via `SIGRTMIN+9` only when state changes (zero idle polling; suppressed while screen is blanked).
 
 ---
 

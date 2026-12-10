@@ -1,0 +1,244 @@
+#!/bin/sh
+# p105-sync -- sync Omarchy themes, wallpapers, and files from a Linux/Omarchy
+# host to an iPad mini 1 (P105AP) over USB-ECM / Wi-Fi SSH.
+#
+# Usage:
+#   p105-sync [--host USER@IP] [--no-resize] [all]
+#   p105-sync theme [NAME|PATH]      sync active Omarchy theme (or named/path)
+#   p105-sync themes                 sync all Omarchy colors.toml palettes
+#   p105-sync wallpaper [FILE|solid] sync active Omarchy wallpaper (or file)
+#   p105-sync push FILE...           copy file(s) to /root/Downloads on iPad
+#   p105-sync status                 show iPad theme, RAM, battery, taskmgr
+#
+# Environment:
+#   P105_HOST      SSH target (default: root@10.55.0.2)
+#   P105_SSH_OPTS  extra ssh/scp options (default: -o ConnectTimeout=5)
+#   P105_THEME_BIN remote theme command (default: p105-theme)
+set -eu
+
+HOST="${P105_HOST:-root@10.55.0.2}"
+SSH_OPTS="${P105_SSH_OPTS:--o ConnectTimeout=5}"
+THEME_BIN="${P105_THEME_BIN:-p105-theme}"
+RESIZE=1
+
+OMARCHY_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
+OMARCHY_SHARE="/usr/share/omarchy"
+
+die() {
+    printf 'p105-sync: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+rsh() {
+    # shellcheck disable=SC2086
+    ssh $SSH_OPTS "$HOST" "$@"
+}
+
+rcp() {
+    # shellcheck disable=SC2086
+    scp $SSH_OPTS "$@"
+}
+
+slugify() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/^-*//; s/-*$//'
+}
+
+find_theme_toml() {
+    arg=${1:-}
+    if [ -z "$arg" ]; then
+        if [ -f "$OMARCHY_CFG/current/theme/colors.toml" ]; then
+            real=$(readlink -f "$OMARCHY_CFG/current/theme" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/theme")
+            slug=$(slugify "$(basename "$real")")
+            [ -n "$slug" ] && [ "$slug" != "theme" ] || slug="omarchy-current"
+            printf '%s\t%s\n' "$slug" "$OMARCHY_CFG/current/theme/colors.toml"
+            return 0
+        fi
+        die "no active Omarchy theme at $OMARCHY_CFG/current/theme/colors.toml (pass NAME or PATH)"
+    fi
+
+    if [ -f "$arg" ]; then
+        dir=$(basename "$(dirname "$arg")")
+        if [ "$(basename "$arg")" = "colors.toml" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; then
+            slug=$(slugify "$dir")
+        else
+            slug=$(slugify "$(basename "$arg" .toml)")
+        fi
+        printf '%s\t%s\n' "${slug:-custom}" "$arg"
+        return 0
+    fi
+
+    if [ -d "$arg" ] && [ -f "$arg/colors.toml" ]; then
+        printf '%s\t%s\n' "$(slugify "$(basename "$arg")")" "$arg/colors.toml"
+        return 0
+    fi
+
+    for base in "$OMARCHY_CFG/themes" "$OMARCHY_SHARE/themes" "$HOME/.local/share/omarchy/themes"; do
+        if [ -f "$base/$arg/colors.toml" ]; then
+            printf '%s\t%s\n' "$(slugify "$arg")" "$base/$arg/colors.toml"
+            return 0
+        fi
+    done
+
+    die "theme '$arg' not found in Omarchy theme directories or as a file path"
+}
+
+sync_theme() {
+    found=$(find_theme_toml "${1:-}")
+    slug=$(printf '%s' "$found" | cut -f1)
+    toml=$(printf '%s' "$found" | cut -f2)
+
+    printf 'Syncing theme %s (%s) -> %s...\n' "$slug" "$toml" "$HOST"
+    rsh "$THEME_BIN install '$slug' - && $THEME_BIN '$slug'" < "$toml"
+}
+
+sync_all_themes() {
+    count=0
+    for base in "$OMARCHY_SHARE/themes" "$HOME/.local/share/omarchy/themes" "$OMARCHY_CFG/themes"; do
+        [ -d "$base" ] || continue
+        for d in "$base"/*; do
+            [ -f "$d/colors.toml" ] || continue
+            slug=$(slugify "$(basename "$d")")
+            [ -n "$slug" ] || continue
+            if rsh "$THEME_BIN install '$slug' -" < "$d/colors.toml" >/dev/null; then
+                count=$((count + 1))
+            fi
+        done
+    done
+    printf 'Synced %d Omarchy theme palette(s) to %s\n' "$count" "$HOST"
+}
+
+sync_wallpaper() {
+    src=${1:-}
+    if [ "$src" = "solid" ]; then
+        rsh "$THEME_BIN wallpaper solid"
+        return 0
+    fi
+
+    if [ -z "$src" ]; then
+        if [ -f "$OMARCHY_CFG/current/background" ] || [ -L "$OMARCHY_CFG/current/background" ]; then
+            src=$(readlink -f "$OMARCHY_CFG/current/background" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/background")
+        else
+            die "no active Omarchy wallpaper at $OMARCHY_CFG/current/background (pass FILE)"
+        fi
+    fi
+    [ -f "$src" ] || die "wallpaper not found: $src"
+
+    tmp=""
+    trap 'rm -f "${tmp:-}"' EXIT HUP INT TERM
+    upload=$src
+    ext=$(printf '%s' "${src##*.}" | tr '[:upper:]' '[:lower:]')
+    case "$ext" in
+        jpg|jpeg|png|webp) ;;
+        *) ext=jpg ;;
+    esac
+
+    # Downscale large desktop wallpapers to fit iPad mini 1's 1024x768 display
+    # (1024x1024> keeps portrait & landscape sharp while saving RAM/NAND).
+    if [ "$RESIZE" = 1 ]; then
+        if command -v magick >/dev/null 2>&1; then
+            tmp=$(mktemp /tmp/p105-wall.XXXXXX.jpg)
+            if magick "$src" -auto-orient -resize '1024x1024>' -quality 88 "$tmp" 2>/dev/null; then
+                upload=$tmp
+                ext=jpg
+            fi
+        elif command -v convert >/dev/null 2>&1; then
+            tmp=$(mktemp /tmp/p105-wall.XXXXXX.jpg)
+            if convert "$src" -auto-orient -resize '1024x1024>' -quality 88 "$tmp" 2>/dev/null; then
+                upload=$tmp
+                ext=jpg
+            fi
+        fi
+    fi
+
+    remote="/usr/share/backgrounds/cascadia/synced.$ext"
+    printf 'Syncing wallpaper %s -> %s:%s...\n' "$src" "$HOST" "$remote"
+    rsh "mkdir -p /usr/share/backgrounds/cascadia"
+    rcp "$upload" "$HOST:$remote"
+    rsh "$THEME_BIN wallpaper '$remote'"
+    rm -f "${tmp:-}"
+    trap - EXIT HUP INT TERM
+}
+
+push_files() {
+    [ $# -ge 1 ] || die "usage: p105-sync push FILE..."
+    rsh "mkdir -p /root/Downloads"
+    rcp "$@" "$HOST:/root/Downloads/"
+    printf 'Copied %d file(s) to %s:/root/Downloads/\n' "$#" "$HOST"
+}
+
+show_status() {
+    rsh '
+        printf "Host:      %s (%s)\n" "$(hostname)" "$(uname -r)"
+        printf "Theme:     %s\n" "$('"$THEME_BIN"' current 2>/dev/null || echo ?)"
+        printf "Memory:    %s\n" "$(free -m | awk "/Mem:/ {printf \"%d/%d MiB (avail %d MiB)\", \$3, \$2, \$7}")"
+        printf "Swap:      %s\n" "$(free -m | awk "/Swap:/ {printf \"%d/%d MiB\", \$3, \$2}")"
+        printf "Battery:   %s%% (%s)\n" "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo ?)" "$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo ?)"
+        if command -v p105-taskmgr >/dev/null 2>&1; then
+            printf "Watchdog:  %s | Freeze-idle: %s\n" "$(p105-taskmgr watchdog 2>/dev/null || echo ?)" "$(p105-taskmgr freeze-idle 2>/dev/null || echo ?)"
+            printf "Taskmgr:   %s\n" "$(p105-taskmgr status 2>/dev/null || echo ?)"
+        fi
+    '
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --host)
+            [ $# -ge 2 ] || die "--host requires USER@IP"
+            HOST=$2
+            shift 2
+            ;;
+        --no-resize)
+            RESIZE=0
+            shift
+            ;;
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+cmd=${1:-all}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    all)
+        sync_theme
+        if [ -f "$OMARCHY_CFG/current/background" ] || [ -L "$OMARCHY_CFG/current/background" ]; then
+            sync_wallpaper
+        fi
+        ;;
+    theme)
+        sync_theme "${1:-}"
+        ;;
+    themes)
+        sync_all_themes
+        ;;
+    wallpaper)
+        sync_wallpaper "${1:-}"
+        ;;
+    push)
+        push_files "$@"
+        ;;
+    status)
+        show_status
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

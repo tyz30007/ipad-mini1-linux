@@ -1,23 +1,141 @@
 #!/bin/sh
-# p105-theme -- live live theme switcher for labwc + waybar + fuzzel + foot + wvkbd.
+# p105-theme -- live theme switcher for labwc + waybar + fuzzel + foot + wvkbd.
 #
-#   p105-theme [NAME]    apply theme (tokyo-night, catppuccin, gruvbox, nord,
-#                           rose-pine, kanagawa, everforest, matte-black)
-#   p105-theme menu      pick a theme from fuzzel
-#   p105-theme current   print active theme name
-#   p105-theme list      list available themes
+#   p105-theme [NAME|PATH]           apply built-in theme, installed colors.toml,
+#                                    or direct colors.toml file/dir path
+#   p105-theme install NAME [FILE]   install a colors.toml (or stdin via '-')
+#   p105-theme wallpaper FILE|solid  set & apply wallpaper live
+#   p105-theme menu                  pick a theme from fuzzel
+#   p105-theme current               print active theme name
+#   p105-theme list                  list built-in + installed colors.toml themes
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 STATE_DIR=/etc/cascadia/theme
+THEMES_DIR="$STATE_DIR/themes"
 THEME_DIR=/usr/share/themes/P105/openbox-3
-THEMES="tokyo-night catppuccin gruvbox nord rose-pine kanagawa everforest matte-black"
+BUILTIN_THEMES="tokyo-night catppuccin gruvbox nord rose-pine kanagawa everforest matte-black"
 
-mkdir -p "$STATE_DIR" "$THEME_DIR" /root/.config/foot /etc/xdg/waybar-cascadia /etc/xdg/fuzzel
+mkdir -p "$STATE_DIR" "$THEMES_DIR" "$THEME_DIR" /root/.config/foot /etc/xdg/waybar-cascadia /etc/xdg/fuzzel
+
+list_themes() {
+    {
+        for d in "$THEMES_DIR"/*; do
+            if [ -f "$d/colors.toml" ]; then
+                basename "$d"
+            elif [ -f "$d" ]; then
+                case "$d" in
+                    *.toml) basename "$d" .toml ;;
+                esac
+            fi
+        done
+        for t in $BUILTIN_THEMES; do
+            printf '%s\n' "$t"
+        done
+    } | awk '!seen[$0]++'
+}
+
+load_toml() {
+    toml_file=$1
+    parsed=$(awk '
+    function clean(s) {
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        if (substr(s, 1, 1) == "\"" || substr(s, 1, 1) == sprintf("%c", 39)) {
+            q = substr(s, 1, 1)
+            s = substr(s, 2)
+            idx = index(s, q)
+            if (idx > 0) s = substr(s, 1, idx - 1)
+        } else {
+            sub(/[ \t]*#.*$/, "", s)
+            sub(/[ \t]+$/, "", s)
+        }
+        sub(/^#/, "", s)
+        return tolower(s)
+    }
+    function pick(a, b, c, d, e) {
+        if (a != "") return a
+        if (b != "") return b
+        if (c != "") return c
+        if (d != "") return d
+        return e
+    }
+    /^[ \t]*(#|$)/ { next }
+    /^[ \t]*\[/ { next }
+    {
+        eq = index($0, "=")
+        if (eq == 0) next
+        k = substr($0, 1, eq - 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", k)
+        k = tolower(k)
+        v = clean(substr($0, eq + 1))
+        if (v ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) {
+            c[k] = v
+        }
+    }
+    END {
+        bg = c["background"]
+        fg = pick(c["bright_foreground"], c["foreground"], "", "", "")
+        if (bg == "" || fg == "") exit 1
+
+        bg_alt = pick(c["lighter_background"], c["selection"], c["selection_background"], c["color0"], bg)
+        bg_dim = pick(c["dark_background"], c["darker_background"], c["color0"], bg, bg)
+        fg_dim = pick(c["dark_foreground"], c["muted"], c["color8"], c["foreground"], fg)
+        accent = pick(c["accent"], c["blue"], c["color4"], fg, fg)
+        accent2 = pick(c["magenta"], c["bright_magenta"], c["color5"], accent, accent)
+        border = pick(c["accent"], accent, "", "", "")
+
+        c0 = pick(c["color0"], c["darker_background"], c["dark_background"], bg_dim, bg)
+        c1 = pick(c["color1"], c["red"], accent, fg, fg)
+        c2 = pick(c["color2"], c["green"], accent, fg, fg)
+        c3 = pick(c["color3"], c["yellow"], c["orange"], accent, fg)
+        c4 = pick(c["color4"], c["blue"], accent, fg, fg)
+        c5 = pick(c["color5"], c["magenta"], accent2, accent, fg)
+        c6 = pick(c["color6"], c["cyan"], accent, fg, fg)
+        c7 = pick(c["color7"], c["foreground"], fg, fg, fg)
+
+        b0 = pick(c["color8"], c["muted"], c["dark_foreground"], fg_dim, c0)
+        b1 = pick(c["color9"], c["bright_red"], c1, c1, c1)
+        b2 = pick(c["color10"], c["bright_green"], c2, c2, c2)
+        b3 = pick(c["color11"], c["bright_yellow"], c["orange"], c3, c3)
+        b4 = pick(c["color12"], c["bright_blue"], c4, c4, c4)
+        b5 = pick(c["color13"], c["bright_magenta"], c5, c5, c5)
+        b6 = pick(c["color14"], c["bright_cyan"], c6, c6, c6)
+        b7 = pick(c["color15"], c["bright_foreground"], fg, c7, c7)
+
+        printf "BG=%s\nBG_ALT=%s\nBG_DIM=%s\nFG=%s\nFG_DIM=%s\n", bg, bg_alt, bg_dim, fg, fg_dim
+        printf "ACCENT=%s\nACCENT2=%s\nBORDER=%s\n", accent, accent2, border
+        printf "C0=%s\nC1=%s\nC2=%s\nC3=%s\nC4=%s\nC5=%s\nC6=%s\nC7=%s\n", c0, c1, c2, c3, c4, c5, c6, c7
+        printf "B0=%s\nB1=%s\nB2=%s\nB3=%s\nB4=%s\nB5=%s\nB6=%s\nB7=%s\n", b0, b1, b2, b3, b4, b5, b6, b7
+    }' "$toml_file") || {
+        echo "p105-theme: invalid colors.toml '$toml_file' (needs at least background & foreground)" >&2
+        exit 2
+    }
+    eval "$parsed"
+}
+
+resolve_toml() {
+    arg=$1
+    if [ -f "$arg" ]; then
+        printf '%s\n' "$arg"
+    elif [ -d "$arg" ] && [ -f "$arg/colors.toml" ]; then
+        printf '%s\n' "$arg/colors.toml"
+    elif [ -f "$THEMES_DIR/$arg/colors.toml" ]; then
+        printf '%s\n' "$THEMES_DIR/$arg/colors.toml"
+    elif [ -f "$THEMES_DIR/$arg.toml" ]; then
+        printf '%s\n' "$THEMES_DIR/$arg.toml"
+    else
+        return 1
+    fi
+}
 
 palette() {
     # Sets: BG BG_ALT BG_DIM FG FG_DIM ACCENT ACCENT2 BORDER
     #       C0..C7 (normal) B0..B7 (bright)
+    if toml=$(resolve_toml "$1"); then
+        load_toml "$toml"
+        return 0
+    fi
     case "$1" in
         tokyo-night)
             BG=1a1b26; BG_ALT=24283b; BG_DIM=13141c; FG=c0caf5; FG_DIM=565f89
@@ -68,15 +186,70 @@ palette() {
             B0=8a8a8d; B1=b91c1c; B2=ffc107; B3=b90a0a; B4=f59e0b; B5=b91c1c; B6=eaeaea; B7=ffffff
             ;;
         *)
-            echo "p105-theme: unknown theme '$1' (choose: $THEMES)" >&2
+            echo "p105-theme: unknown theme '$1' (run 'p105-theme list')" >&2
             exit 2
             ;;
     esac
 }
 
+apply_wallpaper() {
+    img=$1
+    printf '%s\n' "$img" > "$STATE_DIR/wallpaper"
+    if pidof labwc >/dev/null 2>&1; then
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
+        export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+        pkill -x swaybg 2>/dev/null || true
+        if [ "$img" = "solid" ]; then
+            bg_hex=$(awk '/^background=/ {print $0; exit}' /root/.config/foot/foot.ini 2>/dev/null | cut -d= -f2)
+            setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+                swaybg -c "#${bg_hex:-1a1b26}" >/dev/null 2>&1 </dev/null &
+        elif [ -f "$img" ]; then
+            setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+                swaybg -i "$img" -m fill >/dev/null 2>&1 </dev/null &
+        else
+            echo "p105-theme: wallpaper not found: $img" >&2
+            exit 1
+        fi
+    fi
+    echo "p105-theme: wallpaper set to $img"
+}
+
+install_theme() {
+    slug=$1
+    src=${2:--}
+    case "$slug" in
+        ""|*/*|*..*)
+            echo "p105-theme: invalid theme name '$slug'" >&2
+            exit 2
+            ;;
+    esac
+    tmp="$THEMES_DIR/.${slug}.tmp.$$"
+    if [ "$src" = "-" ]; then
+        cat > "$tmp"
+    else
+        [ -f "$src" ] || { echo "p105-theme: file not found: $src" >&2; exit 1; }
+        cp "$src" "$tmp"
+    fi
+    if ! load_toml "$tmp"; then
+        rm -f "$tmp"
+        exit 2
+    fi
+    mkdir -p "$THEMES_DIR/$slug"
+    mv "$tmp" "$THEMES_DIR/$slug/colors.toml"
+    echo "p105-theme: installed $slug -> $THEMES_DIR/$slug/colors.toml"
+}
+
 apply_theme() {
-    name=$1
-    palette "$name"
+    arg=$1
+    palette "$arg"
+    if [ -f "$arg" ]; then
+        name=$(basename "$(dirname "$arg")")
+        [ "$name" = "." ] && name=$(basename "$arg" .toml)
+    elif [ -d "$arg" ]; then
+        name=$(basename "$arg")
+    else
+        name=$arg
+    fi
     printf '%s\n' "$name" > "$STATE_DIR/theme"
 
     # 1. labwc theme (touch-friendly style, touch-friendly 30x30 titlebar buttons)
@@ -261,13 +434,21 @@ EOF
 
 case "${1:-current}" in
     current) cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night" ;;
-    list)    printf '%s\n' $THEMES ;;
+    list)    list_themes ;;
+    install)
+        [ $# -ge 2 ] || { echo "usage: p105-theme install NAME [FILE|-]" >&2; exit 2; }
+        install_theme "$2" "${3:--}"
+        ;;
+    wallpaper)
+        [ $# -eq 2 ] || { echo "usage: p105-theme wallpaper FILE|solid" >&2; exit 2; }
+        apply_wallpaper "$2"
+        ;;
     menu)
         cur=$(cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night")
         pkill -x fuzzel 2>/dev/null || true
-        choice=$(for t in $THEMES; do
+        choice=$(list_themes | while IFS= read -r t; do
             if [ "$t" = "$cur" ]; then echo "$t  (active)"; else echo "$t"; fi
-        done | fuzzel --dmenu --lines 8 --width 24 --prompt "Theme  ") || exit 0
+        done | fuzzel --dmenu --minimal-lines --lines 12 --width 26 --prompt "Theme  ") || exit 0
         choice=${choice%% *}
         [ -n "$choice" ] && apply_theme "$choice"
         ;;

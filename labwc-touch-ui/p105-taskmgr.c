@@ -28,6 +28,7 @@
  *   p105-taskmgr resume-all          thaw every paused app
  *   p105-taskmgr kill <pid>          thaw + SIGTERM, escalate to SIGKILL
  *   p105-taskmgr watchdog [on|off]   query or toggle auto-freeze watchdog
+ *   p105-taskmgr freeze-idle [on|off] query or toggle auto-freeze on minimize/screen-blank
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -60,12 +61,15 @@
 #define PAUSED_FILE       RUN_DIR "/paused"
 #define FOCUSED_FILE      RUN_DIR "/focused"
 #define WATCHDOG_OFF_FILE RUN_DIR "/watchdog-off"
+#define FREEZE_IDLE_FILE  RUN_DIR "/freeze-idle"
 #define PID_FILE          RUN_DIR "/daemon.pid"
+#define BL_POWER_PATH     "/sys/class/backlight/apple-pmu-wled/bl_power"
 
 #define WAYBAR_SIGNAL     (SIGRTMIN + 9)
 #define TICK_MS           2000
 #define CRIT_TICKS_NEEDED 2     /* 4 s sustained critical before auto-freeze */
 #define RESUME_TICKS_OK   5     /* 10 s sustained healthy before auto-resume */
+#define MINIMIZE_GRACE_MS 3000  /* wait 3 s after minimize before auto-freeze */
 #define MIN_FREEZE_RSS_KB (12 * 1024) /* 12 MiB floor for auto-freeze */
 #define MAX_PROCS         512
 #define MAX_PAUSED        128
@@ -105,10 +109,17 @@ struct proc_info {
 	int is_auto_paused;
 };
 
+enum freeze_reason {
+	FREEZE_MANUAL = 0,
+	FREEZE_PRESSURE = 1,
+	FREEZE_MINIMIZED = 2,
+	FREEZE_BLANKED = 3,
+};
+
 struct paused_entry {
 	pid_t pid;
 	unsigned long long starttime;
-	int auto_frozen; /* 1 = watchdog, 0 = manual */
+	int auto_frozen; /* enum freeze_reason */
 	char comm[32];
 };
 
@@ -118,9 +129,12 @@ struct toplevel {
 	char app_id[128];
 	char title[128];
 	int activated;
+	int minimized;
+	int64_t minimized_since;
 	char pend_app_id[128];
 	char pend_title[128];
 	int pend_activated;
+	int pend_minimized;
 };
 
 static volatile sig_atomic_t g_quit = 0;
@@ -449,7 +463,8 @@ static int load_paused(struct paused_entry *arr, int maxn)
 			    cur_st == st && cur_state == 'T') {
 				arr[n].pid = (pid_t)pid;
 				arr[n].starttime = st;
-				arr[n].auto_frozen = af ? 1 : 0;
+				arr[n].auto_frozen = (af >= FREEZE_MANUAL && af <= FREEZE_BLANKED)
+					? af : FREEZE_PRESSURE;
 				snprintf(arr[n].comm, sizeof(arr[n].comm), "%s", comm);
 				n++;
 			}
@@ -737,15 +752,15 @@ static int freeze_family(pid_t root_pid, int auto_frozen)
 				    paused[j].starttime == p->starttime) {
 					exists = 1;
 					/* Manual pause overrides auto flag */
-					if (!auto_frozen)
-						paused[j].auto_frozen = 0;
+					if (auto_frozen == FREEZE_MANUAL)
+						paused[j].auto_frozen = FREEZE_MANUAL;
 					break;
 				}
 			}
 			if (!exists && npaused < MAX_PAUSED) {
 				paused[npaused].pid = p->pid;
 				paused[npaused].starttime = p->starttime;
-				paused[npaused].auto_frozen = auto_frozen ? 1 : 0;
+				paused[npaused].auto_frozen = auto_frozen;
 				snprintf(paused[npaused].comm,
 					 sizeof(paused[npaused].comm), "%s", p->comm);
 				npaused++;
@@ -803,7 +818,7 @@ static int thaw_all_paused(int only_auto)
 	struct paused_entry remain[MAX_PAUSED];
 
 	for (int i = 0; i < npaused; i++) {
-		if (only_auto && !paused[i].auto_frozen) {
+		if (only_auto && paused[i].auto_frozen == FREEZE_MANUAL) {
 			remain[kept++] = paused[i];
 			continue;
 		}
@@ -812,6 +827,42 @@ static int thaw_all_paused(int only_auto)
 	}
 	save_paused(remain, kept);
 	return thawed;
+}
+
+static int thaw_by_reason(int reason)
+{
+	struct paused_entry paused[MAX_PAUSED];
+	int npaused = load_paused(paused, MAX_PAUSED);
+	int kept = 0, thawed = 0;
+	struct paused_entry remain[MAX_PAUSED];
+
+	for (int i = 0; i < npaused; i++) {
+		if (paused[i].auto_frozen != reason) {
+			remain[kept++] = paused[i];
+			continue;
+		}
+		if (safe_signal_pid(paused[i].pid, paused[i].starttime, SIGCONT) == 0)
+			thawed++;
+	}
+	if (kept != npaused)
+		save_paused(remain, kept);
+	return thawed;
+}
+
+static int is_screen_blanked(void)
+{
+	char buf[32];
+	int fd = open(BL_POWER_PATH, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+	return atoi(buf) != 0;
 }
 
 static int kill_family(pid_t root_pid)
@@ -1000,7 +1051,7 @@ static void tl_update_focused(struct toplevel *tls, char *focused_app,
 static int wl_process_events(int wl_fd, uint8_t *buf, size_t *buflen, size_t bufcap,
 			     int *ftm_bound, struct toplevel *tls,
 			     char *focused_app, size_t focused_sz,
-			     int *focus_changed)
+			     int *focus_changed, int *unmin_changed)
 {
 	ssize_t r = read(wl_fd, buf + *buflen, bufcap - *buflen);
 	if (r < 0) {
@@ -1082,19 +1133,31 @@ static int wl_process_events(int wl_fd, uint8_t *buf, size_t *buflen, size_t buf
 					uint32_t alen;
 					memcpy(&alen, pay, 4);
 					t->pend_activated = 0;
+					t->pend_minimized = 0;
 					if (4 + alen <= plen) {
 						for (uint32_t k = 0; k + 4 <= alen; k += 4) {
 							uint32_t st;
 							memcpy(&st, pay + 4 + k, 4);
-							if (st == 2) /* ACTIVATED */
+							if (st == 1) /* MINIMIZED */
+								t->pend_minimized = 1;
+							else if (st == 2) /* ACTIVATED */
 								t->pend_activated = 1;
 						}
 					}
 				} else if (op == 5) {
 					/* done() */
+					int was_min = t->minimized;
 					snprintf(t->title, sizeof(t->title), "%s", t->pend_title);
 					snprintf(t->app_id, sizeof(t->app_id), "%s", t->pend_app_id);
 					t->activated = t->pend_activated;
+					t->minimized = t->pend_minimized;
+					if (t->minimized && !was_min) {
+						t->minimized_since = now_ms();
+					} else if (!t->minimized) {
+						t->minimized_since = 0;
+						if (was_min)
+							*unmin_changed = 1;
+					}
 					tl_update_focused(tls, focused_app, focused_sz, focus_changed);
 				} else if (op == 6) {
 					/* closed() -> send destroy (opcode 7) */
@@ -1172,28 +1235,118 @@ static pid_t pick_heaviest_victim(const struct proc_info *procs, int n,
 	return best_pid;
 }
 
-static void resume_focused_if_paused(const char *focused_app)
+static void resume_focused_or_visible_if_paused(const struct toplevel *tls,
+						const char *focused_app)
 {
 	struct proc_info procs[MAX_PROCS];
 	struct paused_entry paused[MAX_PAUSED];
 	int npaused, nprocs, resumed = 0;
 
-	if (!focused_app || !*focused_app)
-		return;
 	npaused = load_paused(paused, MAX_PAUSED);
 	if (npaused == 0)
 		return;
-	nprocs = scan_procs(procs, MAX_PROCS, focused_app, paused, npaused);
+	nprocs = scan_procs(procs, MAX_PROCS, focused_app ? focused_app : "",
+			    paused, npaused);
 	for (int i = 0; i < nprocs; i++) {
-		if (procs[i].is_paused && procs[i].is_focused) {
-			fprintf(stderr, "p105-taskmgr: focus woke %s (pid %d)\n",
-				procs[i].comm, (int)procs[i].pid);
+		if (!procs[i].is_paused)
+			continue;
+		int wake = 0;
+		const char *why = "focus";
+		if (procs[i].is_focused) {
+			wake = 1;
+		} else if (procs[i].is_auto_paused == FREEZE_MINIMIZED && tls) {
+			for (int k = 0; k < MAX_TOPLEVELS; k++) {
+				if (tls[k].in_use && !tls[k].minimized &&
+				    tls[k].app_id[0] &&
+				    proc_matches_app_id(&procs[i], tls[k].app_id)) {
+					wake = 1;
+					why = "unminimize";
+					break;
+				}
+			}
+		}
+		if (wake) {
+			fprintf(stderr, "p105-taskmgr: %s woke %s (pid %d)\n",
+				why, procs[i].comm, (int)procs[i].pid);
 			if (thaw_family(procs[i].pid) > 0)
 				resumed++;
 		}
 	}
 	if (resumed > 0)
 		refresh_waybar_state(LVL_CALM);
+}
+
+static int freeze_minimized_apps(const struct toplevel *tls,
+				 const char *focused_app, int64_t now)
+{
+	struct proc_info procs[MAX_PROCS];
+	struct paused_entry paused[MAX_PAUSED];
+	int npaused = load_paused(paused, MAX_PAUSED);
+	int nprocs = scan_procs(procs, MAX_PROCS, focused_app, paused, npaused);
+	int froze_apps = 0;
+
+	for (int i = 0; i < MAX_TOPLEVELS; i++) {
+		if (!tls[i].in_use || !tls[i].minimized || tls[i].activated ||
+		    !tls[i].app_id[0])
+			continue;
+		if (tls[i].minimized_since <= 0 ||
+		    now - tls[i].minimized_since < MINIMIZE_GRACE_MS)
+			continue;
+
+		/* Skip if any other window of the same app is still visible/active */
+		int has_visible = 0;
+		for (int j = 0; j < MAX_TOPLEVELS; j++) {
+			if (!tls[j].in_use || !tls[j].app_id[0])
+				continue;
+			if (strcasecmp(tls[j].app_id, tls[i].app_id) == 0 &&
+			    (!tls[j].minimized || tls[j].activated)) {
+				has_visible = 1;
+				break;
+			}
+		}
+		if (has_visible)
+			continue;
+
+		for (int p = 0; p < nprocs; p++) {
+			if (procs[p].is_protected || procs[p].is_focused ||
+			    procs[p].is_paused)
+				continue;
+			int pi = find_proc_idx(procs, nprocs, procs[p].ppid);
+			if (pi >= 0 && !procs[pi].is_protected)
+				continue;
+			if (proc_matches_app_id(&procs[p], tls[i].app_id)) {
+				if (freeze_family(procs[p].pid, FREEZE_MINIMIZED) > 0) {
+					fprintf(stderr,
+						"p105-taskmgr: minimized -> froze %s (pid %d)\n",
+						procs[p].comm, (int)procs[p].pid);
+					procs[p].is_paused = 1;
+					froze_apps++;
+				}
+			}
+		}
+	}
+	return froze_apps;
+}
+
+static int freeze_all_for_blank(const char *focused_app)
+{
+	struct proc_info procs[MAX_PROCS];
+	struct paused_entry paused[MAX_PAUSED];
+	int npaused = load_paused(paused, MAX_PAUSED);
+	int nprocs = scan_procs(procs, MAX_PROCS, focused_app, paused, npaused);
+	int count = 0;
+
+	for (int i = 0; i < nprocs; i++) {
+		const struct proc_info *p = &procs[i];
+		if (p->is_protected || p->is_paused)
+			continue;
+		int pi = find_proc_idx(procs, nprocs, p->ppid);
+		if (pi >= 0 && !procs[pi].is_protected)
+			continue;
+		if (freeze_family(p->pid, FREEZE_BLANKED) > 0)
+			count++;
+	}
+	return count;
 }
 
 static int cmd_daemon(void)
@@ -1206,6 +1359,7 @@ static int cmd_daemon(void)
 	char last_json[384] = "";
 	enum pressure_level lvl = LVL_CALM;
 	int crit_streak = 0, emerg_streak = 0, ok_streak = 0;
+	int was_blanked = 0, blank_ticks = 0;
 	int64_t next_tick = 0, next_wl_retry = 0;
 	char pid_s[32];
 
@@ -1245,17 +1399,18 @@ static int cmd_daemon(void)
 			struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, timeout);
 			if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
-				int focus_changed = 0;
+				int focus_changed = 0, unmin_changed = 0;
 				if (wl_process_events(wl_fd, wl_buf, &wl_buflen,
 						      sizeof(wl_buf), &ftm_bound,
 						      tls, focused_app,
 						      sizeof(focused_app),
-						      &focus_changed) < 0) {
+						      &focus_changed,
+						      &unmin_changed) < 0) {
 					close(wl_fd);
 					wl_fd = -1;
 					next_wl_retry = now_ms() + 3000;
-				} else if (focus_changed) {
-					resume_focused_if_paused(focused_app);
+				} else if (focus_changed || unmin_changed) {
+					resume_focused_or_visible_if_paused(tls, focused_app);
 				}
 			}
 		} else {
@@ -1305,6 +1460,44 @@ static int cmd_daemon(void)
 		}
 
 		int watchdog_enabled = (access(WATCHDOG_OFF_FILE, F_OK) != 0);
+		int freeze_idle = (access(FREEZE_IDLE_FILE, F_OK) == 0);
+		int blanked = is_screen_blanked();
+		int force_waybar = 0;
+
+		if (freeze_idle) {
+			if (blanked) {
+				blank_ticks++;
+				if (blank_ticks == 1) {
+					int n = freeze_all_for_blank(focused_app);
+					if (n > 0)
+						fprintf(stderr,
+							"p105-taskmgr: screen blanked -> froze %d app(s)\n",
+							n);
+				}
+				was_blanked = 1;
+			} else {
+				if (was_blanked) {
+					int n = thaw_by_reason(FREEZE_BLANKED);
+					if (n > 0)
+						fprintf(stderr,
+							"p105-taskmgr: screen unblanked -> resumed %d process(es)\n",
+							n);
+					was_blanked = 0;
+					blank_ticks = 0;
+					force_waybar = 1;
+				}
+				if (ftm_bound)
+					freeze_minimized_apps(tls, focused_app, now);
+			}
+		} else {
+			if (was_blanked) {
+				thaw_by_reason(FREEZE_BLANKED);
+				was_blanked = 0;
+				force_waybar = 1;
+			}
+			blank_ticks = 0;
+		}
+
 		struct paused_entry paused[MAX_PAUSED];
 		int npaused = load_paused(paused, MAX_PAUSED);
 
@@ -1344,9 +1537,9 @@ static int cmd_daemon(void)
 				npaused = load_paused(paused, MAX_PAUSED);
 			}
 		} else if (watchdog_enabled && ok_streak >= RESUME_TICKS_OK && npaused > 0) {
-			/* Resume one auto-frozen app at a time */
+			/* Resume one pressure-frozen app at a time */
 			for (int i = 0; i < npaused; i++) {
-				if (paused[i].auto_frozen) {
+				if (paused[i].auto_frozen == FREEZE_PRESSURE) {
 					fprintf(stderr,
 						"p105-taskmgr: healthy (avail=%ldM) auto-resuming %s (pid %d)\n",
 						m.avail_kb / 1024,
@@ -1359,13 +1552,14 @@ static int cmd_daemon(void)
 			}
 		}
 
-		/* Only notify Waybar when the rendered status actually changed */
+		/* Only notify Waybar when the rendered status changed and screen is awake */
 		char json[384];
 		format_waybar_json(&m, lvl, npaused, json, sizeof(json));
-		if (strcmp(json, last_json) != 0) {
+		if (force_waybar || strcmp(json, last_json) != 0) {
 			write_atomic(STATE_FILE, json, strlen(json));
 			snprintf(last_json, sizeof(last_json), "%s", json);
-			signal_waybar_if_awake();
+			if (!blanked)
+				signal_waybar_if_awake();
 		}
 	}
 
@@ -1430,8 +1624,8 @@ static int cmd_list(void)
 			fam_rss += procs[fam[k]].rss_kb;
 			if (procs[fam[k]].is_paused)
 				any_paused = 1;
-			if (procs[fam[k]].is_auto_paused)
-				any_auto = 1;
+			if (procs[fam[k]].is_auto_paused > any_auto)
+				any_auto = procs[fam[k]].is_auto_paused;
 			if (procs[fam[k]].is_focused)
 				any_focused = 1;
 		}
@@ -1448,7 +1642,8 @@ static int cmd_list(void)
 
 	for (int i = 0; i < nrows; i++) {
 		const char *st = rows[i].paused
-			? (rows[i].auto_paused ? "AUTO" : "PAUSED")
+			? (rows[i].auto_paused == FREEZE_PRESSURE ? "AUTO"
+			   : (rows[i].auto_paused >= FREEZE_MINIMIZED ? "IDLE" : "PAUSED"))
 			: (rows[i].focused ? "ACTIVE" : "RUN");
 		printf("%d\t%s\t%ld\t%s\n",
 		       (int)rows[i].pid, st,
@@ -1511,7 +1706,7 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage: p105-taskmgr <daemon|status|list|pause PID|resume PID|"
-		"pause-bg|resume-all|kill PID|watchdog [on|off]>\n");
+		"pause-bg|resume-all|kill PID|watchdog [on|off]|freeze-idle [on|off]>\n");
 }
 
 int main(int argc, char **argv)
@@ -1567,6 +1762,19 @@ int main(int argc, char **argv)
 			unlink(WATCHDOG_OFF_FILE);
 		}
 		printf("%s\n", access(WATCHDOG_OFF_FILE, F_OK) == 0 ? "off" : "on");
+		return 0;
+	}
+	if (strcmp(argv[1], "freeze-idle") == 0) {
+		ensure_run_dir();
+		if (argc == 3 && strcmp(argv[2], "on") == 0) {
+			write_atomic(FREEZE_IDLE_FILE, "1\n", 2);
+		} else if (argc == 3 && strcmp(argv[2], "off") == 0) {
+			unlink(FREEZE_IDLE_FILE);
+			thaw_by_reason(FREEZE_MINIMIZED);
+			thaw_by_reason(FREEZE_BLANKED);
+			refresh_waybar_state(LVL_CALM);
+		}
+		printf("%s\n", access(FREEZE_IDLE_FILE, F_OK) == 0 ? "on" : "off");
 		return 0;
 	}
 

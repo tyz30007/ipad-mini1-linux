@@ -16,18 +16,25 @@ while true; do
     else
         wd_label="Watchdog: OFF (tap to enable)"
     fi
+    fi_st=$(p105-taskmgr freeze-idle)
+    if [ "$fi_st" = "on" ]; then
+        fi_label="Freeze Idle (Min/Blank): ON  (tap to disable)"
+    else
+        fi_label="Freeze Idle (Min/Blank): OFF (tap to enable)"
+    fi
 
     apps=$(p105-taskmgr list | awk -F '\t' '{
-        tag = ($2 == "PAUSED") ? "[PAUSED]" : ($2 == "AUTO" ? "[AUTO-PAUSED]" : ($2 == "ACTIVE" ? "[ACTIVE]" : "        "))
+        tag = ($2 == "PAUSED") ? "[PAUSED]" : ($2 == "AUTO" ? "[AUTO-PAUSED]" : ($2 == "IDLE" ? "[IDLE-PAUSED]" : ($2 == "ACTIVE" ? "[ACTIVE]" : "        ")))
         printf "%s %-14s %4dM  #%s\n", tag, $4, $3, $1
     }')
 
-    menu=$(printf 'RAM %s | ZRAM %s\n%s\nPause Background Apps\nResume All Paused\n%s\nClose' \
+    menu=$(printf 'RAM %s | ZRAM %s\n%s\nPause Background Apps\nResume All Paused\n%s\n%s\nClose' \
         "$ram" "$swp" \
         "${apps:-No user apps running}" \
-        "$wd_label")
+        "$wd_label" \
+        "$fi_label")
 
-    choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --minimal-lines --lines 12 --width 42 --prompt "Tasks  ") || exit 0
+    choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --minimal-lines --lines 13 --width 46 --prompt "Tasks  ") || exit 0
 
     case "$choice" in
         ""|Close|RAM*|"No user apps running")
@@ -45,12 +52,18 @@ while true; do
         "Watchdog: OFF"*)
             p105-taskmgr watchdog on >/dev/null 2>&1 || true
             ;;
+        "Freeze Idle (Min/Blank): ON"*)
+            p105-taskmgr freeze-idle off >/dev/null 2>&1 || true
+            ;;
+        "Freeze Idle (Min/Blank): OFF"*)
+            p105-taskmgr freeze-idle on >/dev/null 2>&1 || true
+            ;;
         *"#"*)
             pid=$(printf '%s\n' "$choice" | sed -n 's/.*#\([0-9][0-9]*\)$/\1/p')
             name=$(printf '%s\n' "$choice" | awk '{print ($1 ~ /^\[/) ? $2 : $1}')
             [ -n "$pid" ] || continue
             case "$choice" in
-                "[PAUSED]"*|"[AUTO-PAUSED]"*)
+                "[PAUSED]"*|"[AUTO-PAUSED]"*|"[IDLE-PAUSED]"*)
                     act=$(printf 'Resume\nKill (TERM -> KILL)\nBack' | \
                         fuzzel --dmenu --minimal-lines --lines 4 --width 28 --prompt "$name (#$pid)  ") || continue
                     ;;
