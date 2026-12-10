@@ -1,13 +1,16 @@
 #!/bin/sh
 # p105-theme -- live theme switcher for labwc + waybar + fuzzel + foot + wvkbd.
 #
-#   p105-theme [NAME|PATH]           apply built-in theme, installed colors.toml,
-#                                    or direct colors.toml file/dir path
-#   p105-theme install NAME [FILE]   install a colors.toml (or stdin via '-')
-#   p105-theme wallpaper FILE|solid  set & apply wallpaper live
-#   p105-theme menu                  pick a theme from fuzzel
-#   p105-theme current               print active theme name
-#   p105-theme list                  list built-in + installed colors.toml themes
+#   p105-theme [NAME|PATH]             apply theme + its matching wallpaper
+#   p105-theme install NAME [FILE|-]   install a colors.toml (or stdin via '-')
+#   p105-theme install-wallpaper NAME FILE [DESTNAME]
+#                                      install a matching wallpaper for NAME
+#   p105-theme wallpaper FILE|solid    set & apply wallpaper live
+#   p105-theme next-wallpaper          cycle wallpapers for the active theme
+#   p105-theme wallpaper-menu          pick a wallpaper from fuzzel
+#   p105-theme menu                    pick a theme from fuzzel
+#   p105-theme current                 print active theme name
+#   p105-theme list                    list built-in + installed colors.toml themes
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -192,26 +195,180 @@ palette() {
     esac
 }
 
+list_theme_wallpapers() {
+    slug=$1
+    bg_dir="$THEMES_DIR/$slug/backgrounds"
+    [ -d "$bg_dir" ] || return 0
+    for f in "$bg_dir"/*; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f")
+        case "$base" in
+            .*|omarchy.*) continue ;;
+            *.jpg|*.jpeg|*.png|*.webp|*.JPG|*.JPEG|*.PNG|*.WEBP)
+                printf '%s\n' "$f"
+                ;;
+        esac
+    done | LC_ALL=C sort
+}
+
+pick_theme_wallpaper() {
+    slug=$1
+    saved=""
+    if [ -f "$THEMES_DIR/$slug/.wallpaper" ]; then
+        saved=$(cat "$THEMES_DIR/$slug/.wallpaper" 2>/dev/null || true)
+    fi
+    if [ -n "$saved" ] && [ -f "$saved" ]; then
+        printf '%s\n' "$saved"
+        return 0
+    fi
+    first=$(list_theme_wallpapers "$slug" | head -n 1)
+    if [ -n "$first" ]; then
+        printf '%s\n' "$first"
+        return 0
+    fi
+    return 1
+}
+
 apply_wallpaper() {
     img=$1
+    cur_theme=$(cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night")
+    if [ "$img" != "solid" ] && [ ! -f "$img" ]; then
+        echo "p105-theme: wallpaper not found: $img" >&2
+        exit 1
+    fi
     printf '%s\n' "$img" > "$STATE_DIR/wallpaper"
+    case "$img" in
+        "$THEMES_DIR/$cur_theme/backgrounds/"*)
+            mkdir -p "$THEMES_DIR/$cur_theme"
+            printf '%s\n' "$img" > "$THEMES_DIR/$cur_theme/.wallpaper"
+            ;;
+    esac
     if pidof labwc >/dev/null 2>&1; then
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
         export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
         pkill -x swaybg 2>/dev/null || true
         if [ "$img" = "solid" ]; then
-            bg_hex=$(awk '/^background=/ {print $0; exit}' /root/.config/foot/foot.ini 2>/dev/null | cut -d= -f2)
+            bg_hex=${BG:-}
+            if [ -z "$bg_hex" ]; then
+                bg_hex=$(awk '/^background=/ {print $0; exit}' /root/.config/foot/foot.ini 2>/dev/null | cut -d= -f2)
+            fi
             setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
                 swaybg -c "#${bg_hex:-1a1b26}" >/dev/null 2>&1 </dev/null &
-        elif [ -f "$img" ]; then
+        else
             setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
                 swaybg -i "$img" -m fill >/dev/null 2>&1 </dev/null &
-        else
-            echo "p105-theme: wallpaper not found: $img" >&2
-            exit 1
         fi
     fi
     echo "p105-theme: wallpaper set to $img"
+}
+
+install_wallpaper() {
+    slug=$1
+    src=${2:--}
+    dest_name=${3:-}
+    case "$slug" in
+        ""|*/*|*..*)
+            echo "p105-theme: invalid theme name '$slug'" >&2
+            exit 2
+            ;;
+    esac
+    if [ -z "$dest_name" ]; then
+        if [ "$src" = "-" ]; then
+            dest_name="1-wallpaper.jpg"
+        else
+            dest_name=$(basename "$src")
+        fi
+    fi
+    case "$dest_name" in
+        ""|*/*|*..*|.*)
+            echo "p105-theme: invalid wallpaper filename '$dest_name'" >&2
+            exit 2
+            ;;
+    esac
+    bg_dir="$THEMES_DIR/$slug/backgrounds"
+    mkdir -p "$bg_dir"
+    tmp="$bg_dir/.${dest_name}.tmp.$$"
+    if [ "$src" = "-" ]; then
+        cat > "$tmp"
+    else
+        [ -f "$src" ] || { echo "p105-theme: file not found: $src" >&2; exit 1; }
+        cp "$src" "$tmp"
+    fi
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        echo "p105-theme: empty wallpaper file" >&2
+        exit 1
+    fi
+    mv "$tmp" "$bg_dir/$dest_name"
+    echo "p105-theme: installed wallpaper -> $bg_dir/$dest_name"
+}
+
+next_wallpaper() {
+    cur=$(cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night")
+    cur_wall=$(cat "$STATE_DIR/wallpaper" 2>/dev/null || true)
+    walls=$(list_theme_wallpapers "$cur")
+    if [ -z "$walls" ]; then
+        echo "p105-theme: no wallpapers installed for theme '$cur'" >&2
+        exit 1
+    fi
+    next=$(printf '%s\n' "$walls" | awk -v cur="$cur_wall" '
+        NR == 1 { first = $0 }
+        found { print $0; printed = 1; exit }
+        $0 == cur { found = 1 }
+        END { if (!printed && first != "") print first }
+    ')
+    [ -n "$next" ] && apply_wallpaper "$next"
+}
+
+wallpaper_menu() {
+    cur=$(cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night")
+    cur_wall=$(cat "$STATE_DIR/wallpaper" 2>/dev/null || true)
+    walls=$(list_theme_wallpapers "$cur")
+    wall_count=0
+    if [ -n "$walls" ]; then
+        wall_count=$(printf '%s\n' "$walls" | wc -l | tr -d ' ')
+    fi
+    pkill -x fuzzel 2>/dev/null || true
+    choice=$({
+        if [ "$wall_count" -gt 1 ]; then
+            printf 'Next Theme Wallpaper\n'
+        fi
+        if [ -n "$walls" ]; then
+            printf '%s\n' "$walls" | while IFS= read -r w; do
+                b=$(basename "$w")
+                if [ "$w" = "$cur_wall" ]; then
+                    printf '%s  (active)\n' "$b"
+                else
+                    printf '%s\n' "$b"
+                fi
+            done
+        fi
+        if [ -f /usr/share/backgrounds/cascadia/stars.png ]; then
+            if [ "$cur_wall" = "/usr/share/backgrounds/cascadia/stars.png" ]; then
+                printf 'Cascadia Stars  (active)\n'
+            else
+                printf 'Cascadia Stars\n'
+            fi
+        fi
+        if [ "$cur_wall" = "solid" ]; then
+            printf 'Solid Theme Color  (active)\n'
+        else
+            printf 'Solid Theme Color\n'
+        fi
+    } | fuzzel --dmenu --minimal-lines --lines 12 --width 30 --prompt "Wallpaper  ") || exit 0
+
+    clean=$(printf '%s' "$choice" | sed 's/  (active)$//')
+    case "$clean" in
+        "") exit 0 ;;
+        "Next Theme Wallpaper") next_wallpaper ;;
+        "Cascadia Stars") apply_wallpaper /usr/share/backgrounds/cascadia/stars.png ;;
+        "Solid Theme Color") apply_wallpaper solid ;;
+        *)
+            if [ -f "$THEMES_DIR/$cur/backgrounds/$clean" ]; then
+                apply_wallpaper "$THEMES_DIR/$cur/backgrounds/$clean"
+            fi
+            ;;
+    esac
 }
 
 install_theme() {
@@ -411,7 +568,14 @@ EOF
     printf '%s\n' "--bg $BG --fg $BG_ALT --fg-sp $BG_DIM --press $ACCENT --press-sp $ACCENT2 --text $FG --text-sp $ACCENT -R 7 -H 300 -L 220" \
         > "$STATE_DIR/wvkbd.args"
 
-    # 6. Live reload if labwc is running
+    # 6. Apply matching theme wallpaper (or refresh solid color if on solid)
+    if match_wall=$(pick_theme_wallpaper "$name"); then
+        apply_wallpaper "$match_wall" >/dev/null
+    elif [ "$(cat "$STATE_DIR/wallpaper" 2>/dev/null || true)" = "solid" ]; then
+        apply_wallpaper solid >/dev/null
+    fi
+
+    # 7. Live reload if labwc is running
     if pidof labwc >/dev/null 2>&1; then
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
         export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
@@ -439,9 +603,19 @@ case "${1:-current}" in
         [ $# -ge 2 ] || { echo "usage: p105-theme install NAME [FILE|-]" >&2; exit 2; }
         install_theme "$2" "${3:--}"
         ;;
+    install-wallpaper)
+        [ $# -ge 2 ] || { echo "usage: p105-theme install-wallpaper NAME [FILE|-] [DESTNAME]" >&2; exit 2; }
+        install_wallpaper "$2" "${3:--}" "${4:-}"
+        ;;
     wallpaper)
         [ $# -eq 2 ] || { echo "usage: p105-theme wallpaper FILE|solid" >&2; exit 2; }
         apply_wallpaper "$2"
+        ;;
+    next-wallpaper)
+        next_wallpaper
+        ;;
+    wallpaper-menu)
+        wallpaper_menu
         ;;
     menu)
         cur=$(cat "$STATE_DIR/theme" 2>/dev/null || echo "tokyo-night")

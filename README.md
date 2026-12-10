@@ -22,10 +22,10 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 | [`pico-boot/`](pico-boot/) | Raspberry Pi Pico (`RP2040`, 16 MiB flash) flash-store packager (`pico-store.py`) and verification tests for packing `iBSS`, `iBEC`, and `loader-boot-slim` into a `5.1 MiB` UF2 at flash `+1 MiB`. |
 | [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme` with Omarchy `colors.toml` support, `p105-sync`, `p105-menu`, `p105-osk-auto.c`, `p105-taskmgr.c`, `p105-taskmgr-ui`, and XBM titlebar buttons). |
 
-### Omarchy `colors.toml` Themes & Host Sync (`p105-theme` + `p105-sync`)
+### Omarchy `colors.toml` Themes, Matching Wallpapers & Host Sync (`p105-theme` + `p105-sync`)
 
-- **`labwc-touch-ui/p105-theme`** parses standard Omarchy `colors.toml` palettes (both semantic keys and classic `color0`–`color15`) from `/etc/cascadia/theme/themes/<slug>/colors.toml` or a direct path, falling back to 8 built-in themes. Includes `install` and `wallpaper` subcommands for live updates.
-- **`labwc-touch-ui/p105-sync`** runs on a Linux/Omarchy laptop over USB-ECM or Wi-Fi SSH (`root@10.55.0.2` by default) to mirror the active Omarchy theme (`p105-sync theme`), bulk-sync all Omarchy palettes (`p105-sync themes`), downscale and apply the active wallpaper (`p105-sync wallpaper`), push files to `/root/Downloads` (`p105-sync push`), or query iPad status (`p105-sync status`).
+- **`labwc-touch-ui/p105-theme`** parses standard Omarchy `colors.toml` palettes (both semantic keys and classic `color0`–`color15`) from `/etc/cascadia/theme/themes/<slug>/colors.toml` or a direct path, falling back to 8 built-in themes. Switching themes automatically applies that theme's matching wallpaper from `/etc/cascadia/theme/themes/<slug>/backgrounds/` (remembering your last-picked wallpaper per theme, with `next-wallpaper` cycling and `wallpaper-menu` integrated into `p105-menu`).
+- **`labwc-touch-ui/p105-sync`** runs on a Linux/Omarchy laptop over USB-ECM or Wi-Fi SSH (`root@10.55.0.2` by default) to sync the active Omarchy theme + matching wallpaper (`p105-sync theme`), bulk-sync all Omarchy themes and their matching wallpapers (`p105-sync themes`, with `--all-wallpapers` or `--no-wallpaper`), convert `.webp`/large desktop backgrounds to iPad-sized `1024x1024>` JPEGs for `swaybg`, push files to `/root/Downloads` (`p105-sync push`), or query iPad status (`p105-sync status`).
 
 ### Touch Task Manager & Memory-Pressure Watchdog (`p105-taskmgr`)
 

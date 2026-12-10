@@ -8,23 +8,10 @@ killall fuzzel 2>/dev/null && exit 0
 killall -USR1 wvkbd-mobintl 2>/dev/null || true
 
 BL=/sys/class/backlight/apple-pmu-wled
-BG_STATE=/etc/cascadia/theme/wallpaper
 
 pick() {
     prompt=$1; shift
     printf '%s\n' "$@" | fuzzel --dmenu --minimal-lines --lines 11 --width 26 --prompt "$prompt  "
-}
-
-set_wallpaper() {
-    img=$1
-    mkdir -p /etc/cascadia/theme
-    printf '%s\n' "$img" > "$BG_STATE"
-    killall swaybg 2>/dev/null || true
-    if [ "$img" = "solid" ]; then
-        setsid swaybg -c '#1a1b26' >/dev/null 2>&1 </dev/null &
-    elif [ -f "$img" ]; then
-        setsid swaybg -i "$img" -m fill >/dev/null 2>&1 </dev/null &
-    fi
 }
 
 has_s2idle=0
@@ -62,11 +49,7 @@ case "$choice" in
         exec p105-theme menu
         ;;
     Wallpaper)
-        w=$(pick "Wallpaper" "Cascadia Stars" "Solid Dark") || exit 0
-        case "$w" in
-            "Cascadia Stars")  set_wallpaper /usr/share/backgrounds/cascadia/stars.png ;;
-            "Solid Dark")      set_wallpaper solid ;;
-        esac
+        exec p105-theme wallpaper-menu
         ;;
     Wi-Fi)
         exec wifi-menu

@@ -1,11 +1,11 @@
 #!/bin/sh
-# p105-sync -- sync Omarchy themes, wallpapers, and files from a Linux/Omarchy
-# host to an iPad mini 1 (P105AP) over USB-ECM / Wi-Fi SSH.
+# p105-sync -- sync Omarchy themes, matching wallpapers, and files from a
+# Linux/Omarchy host to an iPad mini 1 (P105AP) over USB-ECM / Wi-Fi SSH.
 #
 # Usage:
-#   p105-sync [--host USER@IP] [--no-resize] [all]
-#   p105-sync theme [NAME|PATH]      sync active Omarchy theme (or named/path)
-#   p105-sync themes                 sync all Omarchy colors.toml palettes
+#   p105-sync [--host USER@IP] [--no-resize] [--no-wallpaper] [--all-wallpapers] [all]
+#   p105-sync theme [NAME|PATH]      sync Omarchy theme + matching wallpaper
+#   p105-sync themes                 sync all Omarchy themes + matching wallpapers
 #   p105-sync wallpaper [FILE|solid] sync active Omarchy wallpaper (or file)
 #   p105-sync push FILE...           copy file(s) to /root/Downloads on iPad
 #   p105-sync status                 show iPad theme, RAM, battery, taskmgr
@@ -20,6 +20,8 @@ HOST="${P105_HOST:-root@10.55.0.2}"
 SSH_OPTS="${P105_SSH_OPTS:--o ConnectTimeout=5}"
 THEME_BIN="${P105_THEME_BIN:-p105-theme}"
 RESIZE=1
+WITH_WALLPAPER=1
+ALL_WALLPAPERS=0
 
 OMARCHY_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
 OMARCHY_SHARE="/usr/share/omarchy"
@@ -47,6 +49,109 @@ slugify() {
     printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/^-*//; s/-*$//'
 }
 
+# Lists real wallpapers in <theme_dir>/backgrounds/, ignoring omarchy.* icons & subdirs.
+list_theme_backgrounds() {
+    bg_dir="$1/backgrounds"
+    [ -d "$bg_dir" ] || return 0
+    for f in "$bg_dir"/*; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f")
+        case "$base" in
+            .*|omarchy.*) continue ;;
+            *.jpg|*.jpeg|*.png|*.webp|*.JPG|*.JPEG|*.PNG|*.WEBP)
+                printf '%s\n' "$f"
+                ;;
+        esac
+    done | LC_ALL=C sort
+}
+
+# Converts/downscales a wallpaper into a swaybg-friendly JPEG on stdout-path ($2).
+# Outputs resulting filename extension ("jpg" or original) on stdout.
+prepare_wallpaper() {
+    src=$1
+    out_base=$2
+    ext=$(printf '%s' "${src##*.}" | tr '[:upper:]' '[:lower:]')
+    need_conv=0
+    [ "$RESIZE" = 1 ] && need_conv=1
+    [ "$ext" = "webp" ] && need_conv=1
+
+    if [ "$need_conv" = 1 ]; then
+        out="${out_base}.jpg"
+        if command -v magick >/dev/null 2>&1; then
+            if [ "$RESIZE" = 1 ]; then
+                magick "$src" -auto-orient -resize '1024x1024>' -quality 88 "$out" 2>/dev/null && {
+                    printf '%s\tjpg\n' "$out"
+                    return 0
+                }
+            else
+                magick "$src" -auto-orient -quality 90 "$out" 2>/dev/null && {
+                    printf '%s\tjpg\n' "$out"
+                    return 0
+                }
+            fi
+        elif command -v convert >/dev/null 2>&1; then
+            if [ "$RESIZE" = 1 ]; then
+                convert "$src" -auto-orient -resize '1024x1024>' -quality 88 "$out" 2>/dev/null && {
+                    printf '%s\tjpg\n' "$out"
+                    return 0
+                }
+            else
+                convert "$src" -auto-orient -quality 90 "$out" 2>/dev/null && {
+                    printf '%s\tjpg\n' "$out"
+                    return 0
+                }
+            fi
+        elif command -v ffmpeg >/dev/null 2>&1; then
+            vf=""
+            [ "$RESIZE" = 1 ] && vf="-vf scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease"
+            # shellcheck disable=SC2086
+            ffmpeg -y -loglevel error -i "$src" $vf -q:v 3 "$out" 2>/dev/null && {
+                printf '%s\tjpg\n' "$out"
+                return 0
+            }
+        fi
+    fi
+
+    case "$ext" in
+        jpg|jpeg|png|webp) ;;
+        *) ext=jpg ;;
+    esac
+    printf '%s\t%s\n' "$src" "$ext"
+}
+
+install_theme_wallpapers() {
+    slug=$1
+    theme_dir=$2
+    [ "$WITH_WALLPAPER" = 1 ] || return 0
+    [ -n "$theme_dir" ] && [ -d "$theme_dir/backgrounds" ] || return 0
+
+    walls=$(list_theme_backgrounds "$theme_dir")
+    [ -n "$walls" ] || return 0
+    if [ "$ALL_WALLPAPERS" != 1 ]; then
+        walls=$(printf '%s\n' "$walls" | head -n 1)
+    fi
+
+    tmp_dir=$(mktemp -d /tmp/p105-walls.XXXXXX)
+    trap 'rm -rf "${tmp_dir:-}"' EXIT HUP INT TERM
+
+    wcount=0
+    printf '%s\n' "$walls" | while IFS= read -r w; do
+        [ -f "$w" ] || continue
+        stem=$(slugify "$(basename "$w" | sed 's/\.[^.]*$//')")
+        [ -n "$stem" ] || stem="1-wallpaper"
+        prep=$(prepare_wallpaper "$w" "$tmp_dir/$stem")
+        upload=$(printf '%s' "$prep" | cut -f1)
+        ext=$(printf '%s' "$prep" | cut -f2)
+        dest="${stem}.${ext}"
+        rsh "$THEME_BIN install-wallpaper '$slug' - '$dest'" < "$upload" >/dev/null
+        wcount=$((wcount + 1))
+    done
+
+    rm -rf "$tmp_dir"
+    trap - EXIT HUP INT TERM
+}
+
+# Prints: slug \t colors.toml \t theme_dir
 find_theme_toml() {
     arg=${1:-}
     if [ -z "$arg" ]; then
@@ -54,31 +159,32 @@ find_theme_toml() {
             real=$(readlink -f "$OMARCHY_CFG/current/theme" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/theme")
             slug=$(slugify "$(basename "$real")")
             [ -n "$slug" ] && [ "$slug" != "theme" ] || slug="omarchy-current"
-            printf '%s\t%s\n' "$slug" "$OMARCHY_CFG/current/theme/colors.toml"
+            printf '%s\t%s\t%s\n' "$slug" "$OMARCHY_CFG/current/theme/colors.toml" "$real"
             return 0
         fi
         die "no active Omarchy theme at $OMARCHY_CFG/current/theme/colors.toml (pass NAME or PATH)"
     fi
 
     if [ -f "$arg" ]; then
-        dir=$(basename "$(dirname "$arg")")
+        tdir=$(dirname "$arg")
+        dir=$(basename "$tdir")
         if [ "$(basename "$arg")" = "colors.toml" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; then
             slug=$(slugify "$dir")
         else
             slug=$(slugify "$(basename "$arg" .toml)")
         fi
-        printf '%s\t%s\n' "${slug:-custom}" "$arg"
+        printf '%s\t%s\t%s\n' "${slug:-custom}" "$arg" "$tdir"
         return 0
     fi
 
     if [ -d "$arg" ] && [ -f "$arg/colors.toml" ]; then
-        printf '%s\t%s\n' "$(slugify "$(basename "$arg")")" "$arg/colors.toml"
+        printf '%s\t%s\t%s\n' "$(slugify "$(basename "$arg")")" "$arg/colors.toml" "$arg"
         return 0
     fi
 
     for base in "$OMARCHY_CFG/themes" "$OMARCHY_SHARE/themes" "$HOME/.local/share/omarchy/themes"; do
         if [ -f "$base/$arg/colors.toml" ]; then
-            printf '%s\t%s\n' "$(slugify "$arg")" "$base/$arg/colors.toml"
+            printf '%s\t%s\t%s\n' "$(slugify "$arg")" "$base/$arg/colors.toml" "$base/$arg"
             return 0
         fi
     done
@@ -90,9 +196,12 @@ sync_theme() {
     found=$(find_theme_toml "${1:-}")
     slug=$(printf '%s' "$found" | cut -f1)
     toml=$(printf '%s' "$found" | cut -f2)
+    tdir=$(printf '%s' "$found" | cut -f3)
 
     printf 'Syncing theme %s (%s) -> %s...\n' "$slug" "$toml" "$HOST"
-    rsh "$THEME_BIN install '$slug' - && $THEME_BIN '$slug'" < "$toml"
+    rsh "$THEME_BIN install '$slug' -" < "$toml"
+    install_theme_wallpapers "$slug" "$tdir"
+    rsh "$THEME_BIN '$slug'"
 }
 
 sync_all_themes() {
@@ -104,11 +213,17 @@ sync_all_themes() {
             slug=$(slugify "$(basename "$d")")
             [ -n "$slug" ] || continue
             if rsh "$THEME_BIN install '$slug' -" < "$d/colors.toml" >/dev/null; then
+                install_theme_wallpapers "$slug" "$d"
                 count=$((count + 1))
+                printf '  synced %s\n' "$slug"
             fi
         done
     done
-    printf 'Synced %d Omarchy theme palette(s) to %s\n' "$count" "$HOST"
+    if [ "$WITH_WALLPAPER" = 1 ]; then
+        printf 'Synced %d Omarchy theme(s) with matching wallpapers to %s\n' "$count" "$HOST"
+    else
+        printf 'Synced %d Omarchy theme palette(s) to %s\n' "$count" "$HOST"
+    fi
 }
 
 sync_wallpaper() {
@@ -127,39 +242,19 @@ sync_wallpaper() {
     fi
     [ -f "$src" ] || die "wallpaper not found: $src"
 
-    tmp=""
-    trap 'rm -f "${tmp:-}"' EXIT HUP INT TERM
-    upload=$src
-    ext=$(printf '%s' "${src##*.}" | tr '[:upper:]' '[:lower:]')
-    case "$ext" in
-        jpg|jpeg|png|webp) ;;
-        *) ext=jpg ;;
-    esac
+    tmp_dir=$(mktemp -d /tmp/p105-wall.XXXXXX)
+    trap 'rm -rf "${tmp_dir:-}"' EXIT HUP INT TERM
 
-    # Downscale large desktop wallpapers to fit iPad mini 1's 1024x768 display
-    # (1024x1024> keeps portrait & landscape sharp while saving RAM/NAND).
-    if [ "$RESIZE" = 1 ]; then
-        if command -v magick >/dev/null 2>&1; then
-            tmp=$(mktemp /tmp/p105-wall.XXXXXX.jpg)
-            if magick "$src" -auto-orient -resize '1024x1024>' -quality 88 "$tmp" 2>/dev/null; then
-                upload=$tmp
-                ext=jpg
-            fi
-        elif command -v convert >/dev/null 2>&1; then
-            tmp=$(mktemp /tmp/p105-wall.XXXXXX.jpg)
-            if convert "$src" -auto-orient -resize '1024x1024>' -quality 88 "$tmp" 2>/dev/null; then
-                upload=$tmp
-                ext=jpg
-            fi
-        fi
-    fi
+    prep=$(prepare_wallpaper "$src" "$tmp_dir/synced")
+    upload=$(printf '%s' "$prep" | cut -f1)
+    ext=$(printf '%s' "$prep" | cut -f2)
 
     remote="/usr/share/backgrounds/cascadia/synced.$ext"
     printf 'Syncing wallpaper %s -> %s:%s...\n' "$src" "$HOST" "$remote"
     rsh "mkdir -p /usr/share/backgrounds/cascadia"
     rcp "$upload" "$HOST:$remote"
     rsh "$THEME_BIN wallpaper '$remote'"
-    rm -f "${tmp:-}"
+    rm -rf "$tmp_dir"
     trap - EXIT HUP INT TERM
 }
 
@@ -174,6 +269,7 @@ show_status() {
     rsh '
         printf "Host:      %s (%s)\n" "$(hostname)" "$(uname -r)"
         printf "Theme:     %s\n" "$('"$THEME_BIN"' current 2>/dev/null || echo ?)"
+        printf "Wallpaper: %s\n" "$(cat /etc/cascadia/theme/wallpaper 2>/dev/null || echo ?)"
         printf "Memory:    %s\n" "$(free -m | awk "/Mem:/ {printf \"%d/%d MiB (avail %d MiB)\", \$3, \$2, \$7}")"
         printf "Swap:      %s\n" "$(free -m | awk "/Swap:/ {printf \"%d/%d MiB\", \$3, \$2}")"
         printf "Battery:   %s%% (%s)\n" "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo ?)" "$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo ?)"
@@ -193,6 +289,14 @@ while [ $# -gt 0 ]; do
             ;;
         --no-resize)
             RESIZE=0
+            shift
+            ;;
+        --no-wallpaper)
+            WITH_WALLPAPER=0
+            shift
+            ;;
+        --all-wallpapers)
+            ALL_WALLPAPERS=1
             shift
             ;;
         -h|--help|help)
@@ -218,7 +322,7 @@ cmd=${1:-all}
 case "$cmd" in
     all)
         sync_theme
-        if [ -f "$OMARCHY_CFG/current/background" ] || [ -L "$OMARCHY_CFG/current/background" ]; then
+        if [ "$WITH_WALLPAPER" = 1 ] && { [ -f "$OMARCHY_CFG/current/background" ] || [ -L "$OMARCHY_CFG/current/background" ]; }; then
             sync_wallpaper
         fi
         ;;
