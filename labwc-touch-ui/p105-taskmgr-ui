@@ -1,0 +1,69 @@
+#!/bin/sh
+# p105-taskmgr-ui -- Touch Task Manager UI for Cascadia labwc (fuzzel).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+killall fuzzel 2>/dev/null && exit 0
+killall -USR1 wvkbd-mobintl 2>/dev/null || true
+
+while true; do
+    ram=$(free -m | awk '/Mem:/ {printf "%d/%dM (avail %dM)", $3, $2, $7}')
+    swp=$(free -m | awk '/Swap:/ {printf "%d/%dM", $3, $2}')
+    wd=$(p105-taskmgr watchdog)
+    if [ "$wd" = "on" ]; then
+        wd_label="Watchdog: ON  (tap to disable)"
+    else
+        wd_label="Watchdog: OFF (tap to enable)"
+    fi
+
+    apps=$(p105-taskmgr list | awk -F '\t' '{
+        tag = ($2 == "PAUSED") ? "[PAUSED]" : ($2 == "AUTO" ? "[AUTO-PAUSED]" : ($2 == "ACTIVE" ? "[ACTIVE]" : "        "))
+        printf "%s %-14s %4dM  #%s\n", tag, $4, $3, $1
+    }')
+
+    menu=$(printf 'RAM %s | ZRAM %s\n%s\nPause Background Apps\nResume All Paused\n%s\nClose' \
+        "$ram" "$swp" \
+        "${apps:-No user apps running}" \
+        "$wd_label")
+
+    choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --minimal-lines --lines 12 --width 42 --prompt "Tasks  ") || exit 0
+
+    case "$choice" in
+        ""|Close|RAM*|"No user apps running")
+            exit 0
+            ;;
+        "Pause Background Apps")
+            p105-taskmgr pause-bg >/dev/null 2>&1 || true
+            ;;
+        "Resume All Paused")
+            p105-taskmgr resume-all >/dev/null 2>&1 || true
+            ;;
+        "Watchdog: ON"*)
+            p105-taskmgr watchdog off >/dev/null 2>&1 || true
+            ;;
+        "Watchdog: OFF"*)
+            p105-taskmgr watchdog on >/dev/null 2>&1 || true
+            ;;
+        *"#"*)
+            pid=$(printf '%s\n' "$choice" | sed -n 's/.*#\([0-9][0-9]*\)$/\1/p')
+            name=$(printf '%s\n' "$choice" | awk '{print ($1 ~ /^\[/) ? $2 : $1}')
+            [ -n "$pid" ] || continue
+            case "$choice" in
+                "[PAUSED]"*|"[AUTO-PAUSED]"*)
+                    act=$(printf 'Resume\nKill (TERM -> KILL)\nBack' | \
+                        fuzzel --dmenu --minimal-lines --lines 4 --width 28 --prompt "$name (#$pid)  ") || continue
+                    ;;
+                *)
+                    act=$(printf 'Pause (Freeze)\nKill (TERM -> KILL)\nBack' | \
+                        fuzzel --dmenu --minimal-lines --lines 4 --width 28 --prompt "$name (#$pid)  ") || continue
+                    ;;
+            esac
+            case "$act" in
+                "Pause (Freeze)")     p105-taskmgr pause "$pid" >/dev/null 2>&1 || true ;;
+                "Resume")             p105-taskmgr resume "$pid" >/dev/null 2>&1 || true ;;
+                "Kill (TERM -> KILL)") p105-taskmgr kill "$pid" >/dev/null 2>&1 || true ;;
+            esac
+            ;;
+    esac
+done

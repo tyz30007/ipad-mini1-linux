@@ -39,10 +39,11 @@ Wallpaper
 Wi-Fi
 Bluetooth
 Brightness
+Task Manager
 System Info
 Power ▸"
 
-choice=$(printf '%s\n' "$items" | fuzzel --dmenu --minimal-lines --lines 11 --width 26 --prompt "✦ Menu  ") || exit 0
+choice=$(printf '%s\n' "$items" | fuzzel --dmenu --minimal-lines --lines 12 --width 26 --prompt "✦ Menu  ") || exit 0
 
 case "$choice" in
     Apps)
@@ -108,6 +109,9 @@ case "$choice" in
                 [ "$c" = "Power Off" ] && poweroff
                 ;;
         esac
+        ;;
+    "Task Manager")
+        exec p105-taskmgr-ui
         ;;
     "System Info")
         info=$(printf 'Kernel: %s\nUptime: %s\nMemory: %s\nSwap: %s\nBattery: %s%% (%s)\nTheme: %s\nOK' \

@@ -132,7 +132,10 @@ button { padding: 0 14px; color: #$FG; background: transparent; }
     font-weight: bold;
     color: #$ACCENT;
 }
-#custom-apps, #custom-kbd, #custom-rotate { padding: 0 16px; font-size: 21px; color: #$FG; }
+#custom-apps, #custom-kbd, #custom-rotate, #custom-taskmgr { padding: 0 16px; font-size: 21px; color: #$FG; }
+#custom-taskmgr.paused { color: #$ACCENT; font-size: 17px; font-weight: bold; }
+#custom-taskmgr.elevated { color: #$C3; font-size: 17px; font-weight: bold; }
+#custom-taskmgr.critical { color: #$C1; font-size: 17px; font-weight: bold; }
 #taskbar button {
     padding: 4px 14px;
     margin: 6px 3px;
