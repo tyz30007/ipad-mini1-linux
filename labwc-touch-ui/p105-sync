@@ -18,7 +18,7 @@ set -eu
 
 HOST="${P105_HOST:-root@10.55.0.2}"
 SSH_OPTS="${P105_SSH_OPTS:--o ConnectTimeout=5}"
-THEME_BIN="${P105_THEME_BIN:-p105-theme}"
+THEME_BIN="${P105_THEME_BIN:-}"
 RESIZE=1
 WITH_WALLPAPER=1
 ALL_WALLPAPERS=0
@@ -36,13 +36,22 @@ usage() {
 }
 
 rsh() {
+    # Non-interactive Dropbear SSH often omits /usr/local/bin from PATH.
     # shellcheck disable=SC2086
-    ssh $SSH_OPTS "$HOST" "$@"
+    ssh $SSH_OPTS "$HOST" "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; $*"
 }
 
-rcp() {
-    # shellcheck disable=SC2086
-    scp $SSH_OPTS "$@"
+detect_theme_bin() {
+    if [ -n "$THEME_BIN" ]; then
+        return 0
+    fi
+    THEME_BIN=$(rsh 'if command -v p105-theme >/dev/null 2>&1; then echo p105-theme; elif command -v omarchy-theme >/dev/null 2>&1; then echo omarchy-theme; else echo p105-theme; fi')
+}
+
+rput() {
+    local_file=$1
+    remote_file=$2
+    rsh "cat > '$remote_file'" < "$local_file"
 }
 
 slugify() {
@@ -252,7 +261,7 @@ sync_wallpaper() {
     remote="/usr/share/backgrounds/cascadia/synced.$ext"
     printf 'Syncing wallpaper %s -> %s:%s...\n' "$src" "$HOST" "$remote"
     rsh "mkdir -p /usr/share/backgrounds/cascadia"
-    rcp "$upload" "$HOST:$remote"
+    rput "$upload" "$remote"
     rsh "$THEME_BIN wallpaper '$remote'"
     rm -rf "$tmp_dir"
     trap - EXIT HUP INT TERM
@@ -261,7 +270,11 @@ sync_wallpaper() {
 push_files() {
     [ $# -ge 1 ] || die "usage: p105-sync push FILE..."
     rsh "mkdir -p /root/Downloads"
-    rcp "$@" "$HOST:/root/Downloads/"
+    for f in "$@"; do
+        [ -f "$f" ] || die "file not found: $f"
+        base=$(basename "$f")
+        rput "$f" "/root/Downloads/$base"
+    done
     printf 'Copied %d file(s) to %s:/root/Downloads/\n' "$#" "$HOST"
 }
 
@@ -269,14 +282,17 @@ show_status() {
     rsh '
         printf "Host:      %s (%s)\n" "$(hostname)" "$(uname -r)"
         printf "Theme:     %s\n" "$('"$THEME_BIN"' current 2>/dev/null || echo ?)"
-        printf "Wallpaper: %s\n" "$(cat /etc/cascadia/theme/wallpaper 2>/dev/null || echo ?)"
+        printf "Wallpaper: %s\n" "$(cat /etc/cascadia/theme/wallpaper /etc/cascadia/omarchy/wallpaper 2>/dev/null | head -n1 || echo ?)"
         printf "Memory:    %s\n" "$(free -m | awk "/Mem:/ {printf \"%d/%d MiB (avail %d MiB)\", \$3, \$2, \$7}")"
         printf "Swap:      %s\n" "$(free -m | awk "/Swap:/ {printf \"%d/%d MiB\", \$3, \$2}")"
         printf "Battery:   %s%% (%s)\n" "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo ?)" "$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo ?)"
-        if command -v p105-taskmgr >/dev/null 2>&1; then
-            printf "Watchdog:  %s | Freeze-idle: %s\n" "$(p105-taskmgr watchdog 2>/dev/null || echo ?)" "$(p105-taskmgr freeze-idle 2>/dev/null || echo ?)"
-            printf "Taskmgr:   %s\n" "$(p105-taskmgr status 2>/dev/null || echo ?)"
-        fi
+        for tm in p105-taskmgr omarchy-taskmgr; do
+            if command -v "$tm" >/dev/null 2>&1; then
+                printf "Watchdog:  %s | Freeze-idle: %s\n" "$("$tm" watchdog 2>/dev/null || echo ?)" "$("$tm" freeze-idle 2>/dev/null || echo ?)"
+                printf "Taskmgr:   %s\n" "$("$tm" status 2>/dev/null || echo ?)"
+                break
+            fi
+        done
     '
 }
 
@@ -321,24 +337,29 @@ cmd=${1:-all}
 
 case "$cmd" in
     all)
+        detect_theme_bin
         sync_theme
         if [ "$WITH_WALLPAPER" = 1 ] && { [ -f "$OMARCHY_CFG/current/background" ] || [ -L "$OMARCHY_CFG/current/background" ]; }; then
             sync_wallpaper
         fi
         ;;
     theme)
+        detect_theme_bin
         sync_theme "${1:-}"
         ;;
     themes)
+        detect_theme_bin
         sync_all_themes
         ;;
     wallpaper)
+        detect_theme_bin
         sync_wallpaper "${1:-}"
         ;;
     push)
         push_files "$@"
         ;;
     status)
+        detect_theme_bin
         show_status
         ;;
     *)
