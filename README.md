@@ -17,7 +17,7 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 | Directory | Contents |
 |---|---|
 | [`docs/performance-evaluation.md`](docs/performance-evaluation.md) | Full CPU, SGX543MP2 GPU, RAM/cache, ZRAM, and Apple PPN NAND/UBIFS benchmark methodology and verified before/after results (`docs/p105-bench.c` included). |
-| [`patches/apple_mtd-perf.patch`](patches/apple_mtd-perf.patch) | Lazy read-only bad-block scan (~8 s faster kexec loader attach) + 4-slot (64 KiB) zero-copy LRU page read cache for `apple_mtd.c` (**4.7×–8.3× faster UBIFS cold reads**, bitflip-safe, invalidated on write/erase). |
+| [`patches/apple_mtd-perf.patch`](patches/apple_mtd-perf.patch) | Dual-bus overlapped `apple_ppn_read_batch()`, reads-only `IF_CTRL` timing override (`0x20210`, +37% raw NAND reads in a 4-step `dc` eye), `mtd_confirm=ubi-fast` (`6.48 s → 0.59 s` boot scan), and 64-slot (`1 MiB`) tunable LRU page read cache for `apple_mtd.c` (**up to 10.6× faster UBIFS cold reads**). |
 | [`stage4-scripts/`](stage4-scripts/) | Slim kexec loader (`loader-build-slim.sh`, 4.7 MiB XZ), trimmed real kernel (`realslim-build.sh`, 8.6 MiB XZ), and automated end-to-end boot timing harness (`loader-prod-test.sh`). |
 | [`pico-boot/`](pico-boot/) | **PC-less single-Pico (`RP2040`, 16 MiB flash) boot firmware & packager:** TinyUSB Host + direct RP2040 `EPX` bulk OUT uploader (`p105_uploader.c`, ~6 s `4.95 MiB` upload), `+256 KiB` slot linker script (`memmap_slot1.ld`), unified 3-part UF2 packager + simulator (`pico-unified.py`), and `5.1 MiB` flash-store packager (`pico-store.py`). |
 | [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme` with Omarchy `colors.toml` support, `p105-sync`, `p105-menu`, `p105-osk-auto.c`, `p105-taskmgr.c`, `p105-taskmgr-ui`, and XBM titlebar buttons). |
@@ -51,16 +51,18 @@ Verified live on `iPad2,5` (`P105AP`) with a single 16 MiB RP2040 Pico, Y-cable,
 
 ## Headline Verified Results (`iPad2,5` / `P105AP`)
 
-| Metric | Baseline | Optimized (`#34 SMP PREEMPT` + `loader-boot-slim`) | Gain |
+| Metric | Baseline (`#30`) | Optimized (`#35/#36 SMP PREEMPT` + `0x20210` + `64-slot`) | Gain |
 |---|---:|---:|---:|
-| **UBIFS cold read (`libgallium` 16.9 MiB ELF)** | 2.38 MiB/s (`7.11 s`) | **19.75 MiB/s (`0.86 s`)** | **8.30× faster** |
-| **UBIFS cold read (`/boot/zImage` 8.6 MiB XZ)** | 1.74 MiB/s (`4.93 s`) | **8.69 MiB/s (`0.99 s`)** | **4.99× faster** |
-| **Cold small-file read (200× 4 KiB `.so`)** | 37.0 files/s (`5.40 s`) | **143.3 files/s (`1.40 s`)** | **3.87× faster** |
+| **UBIFS cold read (`libgallium` 16.9 MiB ELF)** | 2.38 MiB/s (`7.11 s`) | **25.3 MiB/s (`0.67 s`)** *(29.2 MiB/s at `0x20110`)* | **10.6× faster** |
+| **UBIFS cold read (`/boot/zImage` 8.6 MiB XZ)** | 1.74 MiB/s (`4.93 s`) | **12.1 MiB/s (`0.71 s`)** *(15.7 MiB/s at `0x20110`)* | **6.9× faster** |
+| **Cold small-file read (`100× .so`, 29.9 MiB)** | 14.80 s | **2.29 s** *(1.91 s at `0x20110`)* | **6.5× faster** |
+| **UBIFS write + `fsync` (8 MiB ELF, `zstd` → `lzo`)** | 5.41 MiB/s (`1.48 s`) | **8.89 MiB/s (`0.90 s`, −42% CPU)** | **+64% faster** |
+| **Real-kernel `apple_mtd` attach scan (`ubi-fast`)** | 6.48 s | **0.59 s** | **11.0× faster (−5.9 s)** |
+| **Real-kernel time to `P105 NAND: full root`** | 13.28 s (`#34`) | **7.27 s** | **−6.0 s** |
 | **DRAM sequential read (16 MiB)** | 407.7 MiB/s | **896.6 MiB/s** | **2.20× faster** |
 | **DRAM `memcpy` (16 MiB)** | 320.2 MiB/s | **544.9 MiB/s** | **1.70× faster** |
 | **SGX543MP2 `1024×1024` texture upload+draw** | 93.2 ms | **69.0 ms** | **−26%** |
 | **ZRAM swap (`zstd` → `lz4`)** | 12.3 / 32.2 MiB/s | **33.9 / 62.3 MiB/s** | **2.76× / 1.93×** |
-| **Full cold boot (`sent → SSH` + `labwc`)** | 40.4 s | **24.7 s** | **−15.7 s** |
 | **Idle desktop load average** | 0.56 | **~0.01–0.05** | **~10× lower** |
 
 See [`docs/performance-evaluation.md`](docs/performance-evaluation.md) for the complete breakdown.

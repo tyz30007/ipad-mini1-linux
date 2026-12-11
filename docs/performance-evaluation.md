@@ -162,4 +162,57 @@
 > [!NOTE]
 > Verified end-to-end with `loader-prod-test.sh loader-boot-slim` (`slim-20261209-225503`, `LOADER TEST PASS`, 0 warnings) and flashed to the Pico via `store.uf2`.
 
+---
+
+## 7. UBIFS & Apple PPN NAND Deep Dive (`#34` → `#35/#36`)
+
+Follow-up live storage discovery on the running iPad mini 1 (`P105AP`, `040472P_HYNIX_B_`, `4,213` SLC PEBs, `0` bad PEBs, `max_ec = 1`):
+
+### 7.1 UBIFS Compression & Mount Options
+- **`compr=lzo` vs `compr=zstd` vs `compr=none`** (8 MiB slice of `libgallium-26.1.8.so`, `conv=fsync`, cold read after dropping page cache + flushing `amtd_rcache`):
+
+| Mount `compr=` | Write + `fsync` | Kernel CPU ticks | On-disk size | Cold read |
+|---|---:|---:|---:|---:|
+| `zstd` | 1.48 s (`5.41 MiB/s`) | 145 | 4,476 KiB (`1.83×`) | 0.75 s (`10.67 MiB/s`) |
+| **`lzo`** | **0.90 s (`8.89 MiB/s`, +64%)** | **84 (−42%)** | 5,428 KiB (`1.51×`) | **0.69 s (`11.59 MiB/s`, +8.6%)** |
+| `none` | 1.07 s (`7.48 MiB/s`) | 100 | 7,844 KiB (`1.04×`) | 0.93 s (`8.60 MiB/s`) |
+
+- **`bulk_read` & `no_chk_data_crc`** (reversible remount cold-read tests):
+  - `bulk_read` regressed cold reads by **5–9%** across all workloads (`libgallium` `19.8 → 18.0 MB/s`, `zImage` `8.4 → 7.9 MB/s`, `100× .so` `3.78 → 3.98 s`) because `amtd_rcache` already eliminates sub-page read amplification. Keep `no_bulk_read`.
+  - `no_chk_data_crc` gained only **1.2–3.1%** — keep `chk_data_crc` enabled.
+
+### 7.2 `amtd_rcache` Slot Sizing (`0..64` Slots = `0..1 MiB`)
+Measured via live-tunable `apple_ftl.mtd_rcache_slots` with `rcache_hits`/`rcache_misses` counters (stock `IF_CTRL = 0x23210`):
+
+| Slots (RAM) | `libgallium` (16.9 MiB) | `libgallium` Hit % | `100× .so` (29.9 MiB) | `100× .so` Hit % |
+|---|---:|---:|---:|---:|
+| `0` (0 KiB) | 7.09 s (`2.4 MiB/s`) | 0.0% | 14.80 s | 0.0% |
+| `1` (16 KiB) | 2.35 s (`7.2 MiB/s`) | 69.3% | 6.34 s | 59.6% |
+| `4` (64 KiB, `#34`) | 0.82 s (`20.6 MiB/s`) | 91.5% | 3.69 s | 78.6% |
+| `16` (256 KiB) | 0.80 s (`21.2 MiB/s`) | 91.9% | 3.35 s | 81.2% |
+| `32` (512 KiB) | 0.82 s (`20.6 MiB/s`) | 91.8% | 3.13 s | 82.6% |
+| **`64` (1 MiB)** | **0.81 s (`20.9 MiB/s`)** | **91.8%** | **2.85 s (−23%)** | **84.9%** |
+
+### 7.3 `IF_CTRL` Read-Timing Eye Sweep & Combined UBIFS Cold Reads
+Per-phase instrumentation in `apple_ppn.c` showed **85% of every NAND read** at stock `0x23210` was PIO transfer (`avg_tR = 224 µs`, `avg_PIO = 1,348 µs`). Sweeping `dc = 0..5` across `(rs, rh)` pairs via reads-only `apple_ppn.read_if_ctrl` against a **32 MiB golden SHA-256** (and verifying winners over **128 MiB golden SHA-256**, 0 ECC/CRC errors):
+
+| `rs, rh` | Passing `dc` eye | Width | Raw `/dev/mtd0` (`avg_PIO`) | Notes |
+|---|---|---:|---:|---|
+| `rs=3, rh=2` (`0x23210`, stock) | `0..4` | 5 | `9.41 MiB/s` (`1,348 µs`) | Stock baseline |
+| **`rs=0, rh=2` (`0x20210`)** | **`dc=1, 2, 3, 4`** | **4** | **`12.90 MiB/s` (`939 µs`, +37%)** | **Active daily default** (±1–2 step margin, 128 MiB PASS) |
+| `rs=1, rh=1` (`0x11110`) | `dc=0, 1, 2` | 3 | `12.85 MiB/s` (`938 µs`, +37%) | Dead-center 3-step eye, 128 MiB PASS |
+| `rs=0, rh=1` (`0x20110`/`0x10110`) | `dc=1, 2` | 2 | **`16.24 MiB/s` (`684 µs`, +73%)** | 128 MiB PASS, tighter 2-step eye (opt-in) |
+| `rs=0, rh=0` (`0x10010`) | `dc=1` only | 1 | `16.00 MiB/s` | Zero margin — avoid |
+
+**Combined UBIFS cold reads (`64-slot rcache` + `IF_CTRL`):**
+- `0x23210` (stock): `libgallium` `0.82 s` (`20.6 MiB/s`), `/boot/zImage` `0.95 s` (`9.1 MiB/s`), `100× .so` `2.83 s`
+- **`0x20210` (active default):** `libgallium` **`0.67 s` (`25.3 MiB/s`, 10.6× vs `#30`)**, `/boot/zImage` **`0.71 s` (`12.1 MiB/s`, 6.9× vs `#30`)**, `100× .so` **`2.29 s` (6.5× vs `#30`)**
+- `0x20110` (opt-in): `libgallium` **`0.58 s` (`29.2 MiB/s`)**, `/boot/zImage` **`0.55 s` (`15.7 MiB/s`)**, `100× .so` **`1.91 s`**
+
+### 7.4 Dual-Bus Boot Scan (`ubi-fast`), Clean Shutdown & Hardware BBT Polarity
+- **Boot attach scan (`apple_ppn_read_batch()` + `mtd_confirm=ubi-fast`):** `apple_mtd` page-0 scan dropped from **`6.48 s` → `0.59 s`** (**11× faster**), cutting real-kernel time to `P105 NAND: full root` from **`13.28 s` → `7.27 s`** (**−6.01 s**).
+- **Clean shutdown (`p105_down()`):** Added post-`SIGKILL` settle + 4-retry `mount -o remount,ro /` loop so UBIFS commits cleanly without triggering `UBIFS: recovery needed` (`~1.0 s`) on the next boot.
+- **Hardware BBT polarity (`FEAT_BAD_BLOCK`, `0x84 | cau<<8`):** Confirmed **active-low (`1` = good, `0` = bad)** — `0`-bit counts `(2, 3, 0, 1)` across `(bus0/cau0, bus0/cau1, bus1/cau0, bus1/cau1)` match VFL bad blocks 1:1.
+- **Bonus stability fix (`apple_sgx_drm.c`):** Fixed a `kref` use-after-free in `sgx_job_push()` / `sgx_ioctl_submit()` where `drm_sched_entity_push_job()` could free `job` & `job->bos` before `dma_resv_add_fence()`, `drm_gem_unlock_reservations()`, and `drm_syncobj_replace_fence()` finished, and moved fallible `dma_resv_reserve_fences()` / `drm_sched_job_add_implicit_dependencies()` before `drm_sched_job_arm()`.
+
 

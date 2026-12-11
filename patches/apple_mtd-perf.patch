@@ -1,19 +1,30 @@
-diff --git a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
-index fedd32a..439a03b 100644
---- a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
-+++ b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
-@@ -49,6 +49,7 @@
+diff --git c/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+index 2604596..b126b20 100644
+--- c/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
++++ w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+@@ -48,7 +48,8 @@
+ #include "apple_mtd_classify.h"
  
  #define AMTD_RESERVED_USAGE	0xbff0
- #define AMTD_MAX_BATCH		16	/* pages per program call */
-+#define AMTD_RCACHE_SLOTS	4	/* 4 x 16 KiB page read cache for UBIFS 4 KiB nodes */
+-#define AMTD_MAX_BATCH		16	/* pages per program call */
++#define AMTD_MAX_BATCH		16	/* pages per program/scan batch */
++#define AMTD_RCACHE_MAX		64	/* up to 64 x 16 KiB (1 MiB) page read cache */
  
  static char *p_area = "";
  module_param_named(mtd_area, p_area, charp, 0644);
-@@ -74,6 +75,14 @@ static bool p_verify = true;
+@@ -74,6 +75,23 @@ static bool p_verify = true;
  module_param_named(mtd_verify, p_verify, bool, 0644);
  MODULE_PARM_DESC(mtd_verify, "Read back every programmed page and compare it");
  
++static unsigned int p_rcache_slots = 64;
++module_param_named(mtd_rcache_slots, p_rcache_slots, uint, 0644);
++MODULE_PARM_DESC(mtd_rcache_slots, "Active 16 KiB page read-cache slots (0..64, default 64)");
++
++static u64 p_rcache_hits;
++static u64 p_rcache_misses;
++module_param_named(rcache_hits, p_rcache_hits, ullong, 0644);
++module_param_named(rcache_misses, p_rcache_misses, ullong, 0644);
++
 +struct amtd_rcache_slot {
 +	bool valid;
 +	u32 eb;
@@ -25,25 +36,22 @@ index fedd32a..439a03b 100644
  struct amtd {
  	struct mtd_info mtd;
  	struct apple_ppn *ppn;
-@@ -82,6 +91,7 @@ struct amtd {
- 	u16 *eb_block;
- 	u8 *eb_bank;
- 	unsigned long *bad;
-+	unsigned long *bad_checked;	/* NULL when all blocks scanned at attach */
- 	u32 pages;			/* per eraseblock */
- 	bool slc;
+@@ -88,9 +106,14 @@ struct amtd {
  	bool writable;
-@@ -90,6 +100,9 @@ struct amtd {
+ 	bool ftl_area;
+ 	bool ubi_only;			/* writable only over blank or UBI blocks */
++	bool fast_scan;			/* ubi-fast: scan anchor + strided sample, lazy isbad */
  	u8 *buf;			/* AMTD_MAX_BATCH pages */
  	u8 *meta;			/* SFTL_META_PAGE per page */
  	u8 *vbuf, *vmeta;		/* read-back */
-+	u8 *rcache_buf;			/* AMTD_RCACHE_SLOTS * SFTL_PAGE_SIZE */
-+	struct amtd_rcache_slot rcache[AMTD_RCACHE_SLOTS];
++	u8 *rcache_buf;			/* AMTD_RCACHE_MAX * SFTL_PAGE_SIZE */
++	struct amtd_rcache_slot rcache[AMTD_RCACHE_MAX];
 +	u64 rcache_age;
++	unsigned int rcache_last_active;
  };
  
  static struct amtd *amtd_attached;
-@@ -156,6 +169,50 @@ static int amtd_read_page(struct amtd *m, u32 eb, u32 page, u8 *buf, u8 *meta)
+@@ -157,6 +180,75 @@ static int amtd_read_page(struct amtd *m, u32 eb, u32 page, u8 *buf, u8 *meta)
  	}
  }
  
@@ -51,23 +59,47 @@ index fedd32a..439a03b 100644
 +{
 +	int i;
 +
-+	for (i = 0; i < AMTD_RCACHE_SLOTS; i++)
++	for (i = 0; i < AMTD_RCACHE_MAX; i++)
 +		if (m->rcache[i].valid && m->rcache[i].eb == eb)
 +			m->rcache[i].valid = false;
 +}
 +
-+/* Read one page through the 4-slot LRU cache (caller holds m->lock).
++static void amtd_rcache_invalidate_all(struct amtd *m)
++{
++	int i;
++
++	for (i = 0; i < AMTD_RCACHE_MAX; i++)
++		m->rcache[i].valid = false;
++}
++
++/* Read one page through the tunable LRU cache (caller holds m->lock).
 + * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not. */
 +static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **out_buf)
 +{
++	unsigned int active = min_t(unsigned int, READ_ONCE(p_rcache_slots), AMTD_RCACHE_MAX);
 +	struct amtd_rcache_slot *victim = &m->rcache[0];
-+	int i, ret;
++	unsigned int i;
++	int ret;
 +
-+	for (i = 0; i < AMTD_RCACHE_SLOTS; i++) {
++	if (active != m->rcache_last_active) {
++		amtd_rcache_invalidate_all(m);
++		m->rcache_last_active = active;
++	}
++	if (!active) {
++		p_rcache_misses++;
++		ret = amtd_read_page(m, eb, page, m->buf, m->meta);
++		if (ret < 0)
++			return ret;
++		*out_buf = m->buf;
++		return ret;
++	}
++
++	for (i = 0; i < active; i++) {
 +		struct amtd_rcache_slot *s = &m->rcache[i];
 +
 +		if (s->valid && s->eb == eb && s->page == page) {
 +			s->age = ++m->rcache_age;
++			p_rcache_hits++;
 +			*out_buf = s->data;
 +			return 0;
 +		}
@@ -77,6 +109,7 @@ index fedd32a..439a03b 100644
 +			victim = s;
 +	}
 +
++	p_rcache_misses++;
 +	victim->valid = false;
 +	ret = amtd_read_page(m, eb, page, victim->data, m->meta);
 +	if (ret < 0)
@@ -94,7 +127,7 @@ index fedd32a..439a03b 100644
  static int amtd_read(struct mtd_info *mtd, loff_t from, size_t len, size_t *retlen,
  		     u_char *out)
  {
-@@ -166,17 +223,18 @@ static int amtd_read(struct mtd_info *mtd, loff_t from, size_t len, size_t *retl
+@@ -167,17 +259,18 @@ static int amtd_read(struct mtd_info *mtd, loff_t from, size_t len, size_t *retl
  	mutex_lock(&m->lock);
  	while (len) {
  		u32 eb, page, poff, n;
@@ -115,7 +148,7 @@ index fedd32a..439a03b 100644
  		out += n;
  		from += n;
  		len -= n;
-@@ -209,6 +267,7 @@ static int amtd_write(struct mtd_info *mtd, loff_t to, size_t len, size_t *retle
+@@ -210,6 +303,7 @@ static int amtd_write(struct mtd_info *mtd, loff_t to, size_t len, size_t *retle
  			ret = -EIO;
  			break;
  		}
@@ -123,7 +156,7 @@ index fedd32a..439a03b 100644
  		/* A batch never leaves the eraseblock: pages go in order. */
  		while (n < AMTD_MAX_BATCH && n * mtd->writesize < len && page + n < m->pages) {
  			memcpy(m->buf + n * mtd->writesize, in + n * mtd->writesize, mtd->writesize);
-@@ -266,8 +325,10 @@ static int amtd_erase(struct mtd_info *mtd, struct erase_info *instr)
+@@ -267,8 +361,10 @@ static int amtd_erase(struct mtd_info *mtd, struct erase_info *instr)
  			ret = -EINVAL;
  		if (!ret && test_bit(eb, m->bad))
  			ret = -EIO;
@@ -135,101 +168,151 @@ index fedd32a..439a03b 100644
  		if (ret) {
  			pr_err("apple_mtd: erase eb %u (bank %u block %u): %d\n", eb,
  			       m->eb_bank[eb], m->eb_block[eb], ret);
-@@ -288,6 +349,22 @@ static int amtd_isbad(struct mtd_info *mtd, loff_t ofs)
+@@ -333,11 +429,21 @@ static bool amtd_wanted(bool ftl_area, u32 block, u16 usage)
+ 	return usage == AMTD_RESERVED_USAGE;
+ }
  
- 	if (amtd_locate(m, ofs, &eb, &page, &poff))
- 		return -EINVAL;
-+	if (m->bad_checked && !test_bit(eb, m->bad_checked)) {
-+		mutex_lock(&m->lock);
-+		if (!test_bit(eb, m->bad_checked)) {
-+			u8 st = 0;
-+			int ret = apple_ppn_read_page(m->ppn, m->eb_bank[eb], m->eb_block[eb],
-+						      0, m->slc, m->buf, m->meta, &st);
++static bool amtd_want_fast_check(u32 eb, u32 neb)
++{
++	/* Check all first 64 PEBs (fastmap anchor + layout vol across all 4 banks),
++	 * 4 consecutive PEBs (all 4 banks, both buses) every 64 PEBs, and the last 16 PEBs. */
++	return eb < 64 || (neb > 16 && eb >= neb - 16) || (eb & 63) < 4;
++}
 +
-+			if (amtd_classify(ret, st, m->buf) == AMTD_P0_BAD) {
-+				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n",
-+					m->eb_bank[eb], m->eb_block[eb], ret, st);
-+				set_bit(eb, m->bad);
-+			}
-+			set_bit(eb, m->bad_checked);
-+		}
-+		mutex_unlock(&m->lock);
-+	}
- 	return test_bit(eb, m->bad);
- }
+ static int amtd_build_map(struct amtd *m)
+ {
+ 	struct sftl *fs;
+-	u32 bank, block, n = 0, total = 0, foreign = 0, ubi = 0;
+-	u8 st;
++	struct apple_ppn_read_req batch[AMTD_MAX_BATCH];
++	u32 batch_eb[AMTD_MAX_BATCH];
++	u32 bank, block, n = 0, total = 0, foreign = 0, ubi = 0, checked = 0;
++	u32 eb, bcnt = 0, i;
++	bool lazy_isbad = !m->writable || m->fast_scan;
+ 	int ret;
  
-@@ -301,6 +378,8 @@ static int amtd_markbad(struct mtd_info *mtd, loff_t ofs)
- 	pr_warn("apple_mtd: eb %u (bank %u block %u) marked bad (until the next attach)\n", eb,
- 		m->eb_bank[eb], m->eb_block[eb]);
- 	set_bit(eb, m->bad);
-+	if (m->bad_checked)
-+		set_bit(eb, m->bad_checked);
- 	return 0;
- }
- 
-@@ -344,17 +423,29 @@ static int amtd_build_map(struct amtd *m)
+ 	fs = kvzalloc(sizeof(*fs), GFP_KERNEL);
+@@ -363,36 +469,68 @@ static int amtd_build_map(struct amtd *m)
  	m->eb_block = kcalloc(total, sizeof(*m->eb_block), GFP_KERNEL);
  	m->eb_bank = kcalloc(total, sizeof(*m->eb_bank), GFP_KERNEL);
  	m->bad = bitmap_zalloc(total, GFP_KERNEL);
--	if (!m->eb_block || !m->eb_bank || !m->bad) {
-+	if (!m->writable)
-+		m->bad_checked = bitmap_zalloc(total, GFP_KERNEL);
-+	if (!m->eb_block || !m->eb_bank || !m->bad || (!m->writable && !m->bad_checked)) {
+-	if (!m->writable)
++	if (lazy_isbad)
+ 		m->bad_checked = bitmap_zalloc(total, GFP_KERNEL);
+-	if (!m->eb_block || !m->eb_bank || !m->bad || (!m->writable && !m->bad_checked)) {
++	if (!m->eb_block || !m->eb_bank || !m->bad || (lazy_isbad && !m->bad_checked)) {
  		ret = -ENOMEM;
  		goto out;
  	}
--	/* Block by block across the banks: neighbouring eraseblocks on both buses. */
-+	/*
-+	 * Block by block across the banks: neighbouring eraseblocks on both buses.
-+	 * On read-only attach (e.g. the kexec loader), skip the 4k-block page-0
-+	 * scan and probe bad blocks lazily in amtd_isbad(): UBI fastmap only
-+	 * touches its anchor PEBs, saving ~8 s at boot without weakening the
-+	 * writable mtd_confirm=ubi-only safety scan.
-+	 */
+-	/*
+-	 * Block by block across the banks: neighbouring eraseblocks on both buses.
+-	 * On read-only attach (e.g. the kexec loader), skip the 4k-block page-0
+-	 * scan and probe bad blocks lazily in amtd_isbad(): UBI fastmap only
+-	 * touches its anchor PEBs, saving ~8 s at boot without weakening the
+-	 * writable mtd_confirm=ubi-only safety scan.
+-	 */
++	/* Block by block across the banks: neighbouring eraseblocks alternate buses. */
  	for (block = 0; block < SFTL_BLOCKS && n < total; block++)
  		for (bank = 0; bank < SFTL_BANKS && n < total; bank++) {
  			if (!amtd_wanted(m->ftl_area, block, fs->usage[bank][block]))
  				continue;
  			m->eb_block[n] = block;
  			m->eb_bank[n] = bank;
-+			if (!m->writable) {
-+				n++;
-+				continue;
-+			}
- 			st = 0;
- 			ret = apple_ppn_read_page(m->ppn, bank, block, 0, m->slc, m->buf, m->meta, &st);
- 			switch (amtd_classify(ret, st, m->buf)) {
-@@ -376,13 +467,17 @@ static int amtd_build_map(struct amtd *m)
- 			n++;
- 		}
- 	m->neb = n;
--	pr_info("apple_mtd: page 0 of %u blocks: %u UBI, %u other data, %u blank, %u bad\n", n, ubi,
--		foreign, n - ubi - foreign - (u32)bitmap_weight(m->bad, n),
--		(u32)bitmap_weight(m->bad, n));
--	if (m->writable && m->ubi_only && foreign) {
--		pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=ubi-only refuses to write; erase-ios is the install's\n",
--		       foreign);
--		ret = -EPERM;
+-			if (!m->writable) {
+-				n++;
++			n++;
++		}
++	m->neb = n;
++
 +	if (!m->writable) {
 +		pr_info("apple_mtd: mapped %u blocks read-only (lazy bad-block check)\n", n);
-+	} else {
-+		pr_info("apple_mtd: page 0 of %u blocks: %u UBI, %u other data, %u blank, %u bad\n",
-+			n, ubi, foreign, n - ubi - foreign - (u32)bitmap_weight(m->bad, n),
-+			(u32)bitmap_weight(m->bad, n));
-+		if (m->ubi_only && foreign) {
-+			pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=ubi-only refuses to write; erase-ios is the install's\n",
-+			       foreign);
-+			ret = -EPERM;
++		goto out;
++	}
++
++	/*
++	 * Scan page 0 using dual-bus overlapped batches (AMTD_MAX_BATCH pages =
++	 * both buses active in parallel).  In ubi-fast mode, check the first 64
++	 * PEBs + strided/tail sample across all 4 banks and probe remaining bad
++	 * blocks lazily in amtd_isbad().
++	 */
++	for (eb = 0; eb <= n; eb++) {
++		if (eb < n) {
++			if (m->fast_scan && !amtd_want_fast_check(eb, n))
+ 				continue;
+-			}
+-			st = 0;
+-			ret = apple_ppn_read_page(m->ppn, bank, block, 0, m->slc, m->buf, m->meta, &st);
+-			switch (amtd_classify(ret, st, m->buf)) {
++			batch_eb[bcnt] = eb;
++			batch[bcnt] = (struct apple_ppn_read_req) {
++				.bank = m->eb_bank[eb],
++				.block = m->eb_block[eb],
++				.page = 0,
++				.slc = m->slc,
++				.data = m->buf + bcnt * SFTL_PAGE_SIZE,
++				.meta = m->meta + bcnt * SFTL_META_PAGE,
++			};
++			bcnt++;
++			if (bcnt < AMTD_MAX_BATCH)
++				continue;
 +		}
++		if (!bcnt)
++			break;
++		ret = apple_ppn_read_batch(m->ppn, batch, bcnt);
++		if (ret)
++			goto out;
++		for (i = 0; i < bcnt; i++) {
++			u32 idx = batch_eb[i];
++
++			if (m->bad_checked)
++				set_bit(idx, m->bad_checked);
++			checked++;
++			switch (amtd_classify(batch[i].ret, batch[i].status, batch[i].data)) {
+ 			case AMTD_P0_BAD:
+-				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n", bank,
+-					block, ret, st);
+-				set_bit(n, m->bad);
++				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n",
++					m->eb_bank[idx], m->eb_block[idx], batch[i].ret,
++					batch[i].status);
++				set_bit(idx, m->bad);
+ 				break;
+ 			case AMTD_P0_FOREIGN:
+ 				foreign++;
+@@ -403,21 +541,18 @@ static int amtd_build_map(struct amtd *m)
+ 			case AMTD_P0_BLANK:
+ 				break;
+ 			}
+-			ret = 0;
+-			n++;
+-		}
+-	m->neb = n;
+-	if (!m->writable) {
+-		pr_info("apple_mtd: mapped %u blocks read-only (lazy bad-block check)\n", n);
+-	} else {
+-		pr_info("apple_mtd: page 0 of %u blocks: %u UBI, %u other data, %u blank, %u bad\n",
+-			n, ubi, foreign, n - ubi - foreign - (u32)bitmap_weight(m->bad, n),
+-			(u32)bitmap_weight(m->bad, n));
+-		if (m->ubi_only && foreign) {
+-			pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=ubi-only refuses to write; erase-ios is the install's\n",
+-			       foreign);
+-			ret = -EPERM;
+ 		}
++		bcnt = 0;
++	}
++
++	pr_info("apple_mtd: page 0 of %u/%u blocks (%s): %u UBI, %u other data, %u blank, %u bad\n",
++		checked, n, m->fast_scan ? "ubi-fast dual-bus" : "dual-bus",
++		ubi, foreign, checked - ubi - foreign - (u32)bitmap_weight(m->bad, n),
++		(u32)bitmap_weight(m->bad, n));
++	if (m->ubi_only && foreign) {
++		pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=%s refuses to write; erase-ios is the install's\n",
++		       foreign, p_confirm);
++		ret = -EPERM;
  	}
  out:
  	sftl_exit(fs);
-@@ -399,10 +494,12 @@ static void amtd_free(struct amtd *m)
- 	kfree(m->eb_block);
- 	kfree(m->eb_bank);
- 	bitmap_free(m->bad);
-+	bitmap_free(m->bad_checked);
- 	vfree(m->buf);
+@@ -439,6 +574,7 @@ static void amtd_free(struct amtd *m)
  	kfree(m->meta);
  	vfree(m->vbuf);
  	kfree(m->vmeta);
@@ -237,18 +320,348 @@ index fedd32a..439a03b 100644
  	kfree(m);
  }
  
-@@ -458,10 +555,13 @@ static int amtd_attach(void)
+@@ -484,9 +620,10 @@ static int amtd_attach(void)
+ 		ret = -EPERM;
+ 		goto err;
+ 	}
+-	m->ubi_only = sysfs_streq(p_confirm, "ubi-only");
++	m->fast_scan = sysfs_streq(p_confirm, "ubi-fast");
++	m->ubi_only = m->fast_scan || sysfs_streq(p_confirm, "ubi-only");
+ 	if (m->writable && m->ftl_area && !m->ubi_only && !sysfs_streq(p_confirm, "erase-ios")) {
+-		pr_err("apple_mtd: writing Apple's FTL area erases iOS: needs mtd_confirm=erase-ios (install) or ubi-only (an existing UBI)\n");
++		pr_err("apple_mtd: writing Apple's FTL area erases iOS: needs mtd_confirm=erase-ios (install) or ubi-only/ubi-fast (an existing UBI)\n");
+ 		ret = -EPERM;
+ 		goto err;
+ 	}
+@@ -494,10 +631,14 @@ static int amtd_attach(void)
  	m->meta = kmalloc(AMTD_MAX_BATCH * SFTL_META_PAGE, GFP_KERNEL);
  	m->vbuf = vmalloc(SFTL_PAGE_SIZE);
  	m->vmeta = kmalloc(SFTL_META_PAGE, GFP_KERNEL);
 -	if (!m->buf || !m->meta || !m->vbuf || !m->vmeta) {
-+	m->rcache_buf = vmalloc(AMTD_RCACHE_SLOTS * SFTL_PAGE_SIZE);
++	m->rcache_buf = vmalloc(AMTD_RCACHE_MAX * SFTL_PAGE_SIZE);
 +	if (!m->buf || !m->meta || !m->vbuf || !m->vmeta || !m->rcache_buf) {
  		ret = -ENOMEM;
  		goto err;
  	}
-+	for (ret = 0; ret < AMTD_RCACHE_SLOTS; ret++)
++	for (ret = 0; ret < AMTD_RCACHE_MAX; ret++)
 +		m->rcache[ret].data = m->rcache_buf + ret * SFTL_PAGE_SIZE;
++	m->rcache_last_active = min_t(unsigned int, READ_ONCE(p_rcache_slots), AMTD_RCACHE_MAX);
  	ret = amtd_build_map(m);
  	if (ret)
  		goto err;
+diff --git c/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.c w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.c
+index f820976..2936a2d 100644
+--- c/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.c
++++ w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.c
+@@ -132,6 +132,19 @@ static bool allow_write;
+ module_param(allow_write, bool, 0444);
+ MODULE_PARM_DESC(allow_write, "Permit program and erase operations");
+ 
++static unsigned int read_if_ctrl;
++module_param(read_if_ctrl, uint, 0644);
++MODULE_PARM_DESC(read_if_ctrl, "Override IF_CTRL read timing fields (dc,rs,rh) for reads only (0 = default)");
++
++static u64 read_stats_pages;
++static u64 read_stats_tr_ns;
++static u64 read_stats_pio_ns;
++static u64 read_stats_total_ns;
++module_param(read_stats_pages, ullong, 0644);
++module_param(read_stats_tr_ns, ullong, 0644);
++module_param(read_stats_pio_ns, ullong, 0644);
++module_param(read_stats_total_ns, ullong, 0644);
++
+ #if defined(CONFIG_APPLE_PPN_FAULT_INJECT) && !defined(SFTL_NO_WRITE)
+ #define PPN_INJECT	1
+ /*
+@@ -785,11 +798,18 @@ static int ppn_bringup(struct apple_ppn *p)
+ 	bbt_bytes = DIV_ROUND_UP(p->geo.blocks, 8);
+ 	for (n = 0; n < NBUS; n++) {
+ 		for (c = 0; c < NCAU; c++) {
++			unsigned int b, ones = 0;
++
+ 			ret = get_feature(&p->bus[n], FEAT_BAD_BLOCK | c << 8, buf, bbt_bytes);
+ 			if (ret) {
+ 				dev_err(p->dev, "bus %u cau %u: bad-block table: %d\n", n, c, ret);
+ 				goto out;
+ 			}
++			for (b = 0; b < p->geo.blocks; b++)
++				if (buf[b >> 3] & BIT(b & 7))
++					ones++;
++			dev_info(p->dev, "bus %u cau %u: hw BBT %u/%u bits set (0s=%u)\n",
++				 n, c, ones, p->geo.blocks, p->geo.blocks - ones);
+ 		}
+ 	}
+ out:
+@@ -797,35 +817,108 @@ out:
+ 	return ret;
+ }
+ 
+-static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int block,
+-			  unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
++static inline u32 bus_read_if_ctrl(const struct ppn_bus *b)
++{
++	u32 v = READ_ONCE(read_if_ctrl);
++
++	if (!v)
++		return b->if_ctrl;
++	/* Only override read timing fields (dc, rs, rh); always keep proven write fields. */
++	return (v & 0xfff00u) | (b->if_ctrl & 0x000ffu);
++}
++
++static int read_start(const struct apple_ppn *p, const struct ppn_bus *b,
++		      unsigned int bank, unsigned int block, unsigned int page,
++		      bool slc)
+ {
+-	const struct ppn_bus *b = &p->bus[bank & 1];
+-	u8 st;
+ 	int ret;
+ 
+ 	bus_soft_reset(b);
+ 	ce_select(b);
+ 	clear_events(b);
+ 	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc));
+-	if (!ret)
+-		ret = op_status(b, &st);
+-	if (ret)
+-		goto out;
++	if (!ret) {
++		wr(b, C_CMD, OP_RAW_STATUS);
++		wr(b, C_RW_CTRL, RW_CMD1 | RW_CMD2);
++		ret = wait_phase(b, RW_CMD1 | RW_CMD2);
++	}
++	if (ret) {
++		ce_deselect(b);
++		bus_soft_reset(b);
++		return ret;
++	}
++	poll_start(b);
++	return 0;
++}
++
++static int read_finish(const struct ppn_bus *b, u8 *data, u8 *meta, u8 *status,
++		       u64 *pio_ns)
++{
++	u8 st = poll_finish(b);
++	int ret = 0;
++
+ 	*status = st;
+ 	/* The package has committed to the data; a general error ends it here. */
+ 	if (!(st & ST_GENERAL_ERR)) {
++		ktime_t t0 = ktime_get();
+ 		unsigned int u;
+ 
++		if (READ_ONCE(read_if_ctrl))
++			wr(b, C_IF_CTRL, bus_read_if_ctrl(b));
+ 		ret = cmd_only(b, OP_DATA_OUT);
+ 		for (u = 0; !ret && u < SFTL_LBAS_PER_PAGE; u++)
+ 			ret = rx_unit(b, data + u * SFTL_LBA_SIZE, meta + u * SFTL_META_LBA);
+ 		if (!ret)
+ 			ret = cmd_only(b, OP_END);
++		if (pio_ns)
++			*pio_ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
++	}
++	ce_deselect(b);
++	bus_soft_reset(b);
++	return ret;
++}
++
++static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int block,
++			  unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
++{
++	const struct ppn_bus *b = &p->bus[bank & 1];
++	ktime_t t_all, t_tr;
++	u64 pio_ns = 0;
++	u8 st;
++	int ret;
++
++	t_all = ktime_get();
++	bus_soft_reset(b);
++	ce_select(b);
++	clear_events(b);
++	t_tr = ktime_get();
++	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc));
++	if (!ret)
++		ret = op_status(b, &st);
++	read_stats_tr_ns += ktime_to_ns(ktime_sub(ktime_get(), t_tr));
++	if (ret)
++		goto out;
++	*status = st;
++	/* The package has committed to the data; a general error ends it here. */
++	if (!(st & ST_GENERAL_ERR)) {
++		ktime_t t_pio = ktime_get();
++		unsigned int u;
++
++		if (READ_ONCE(read_if_ctrl))
++			wr(b, C_IF_CTRL, bus_read_if_ctrl(b));
++		ret = cmd_only(b, OP_DATA_OUT);
++		for (u = 0; !ret && u < SFTL_LBAS_PER_PAGE; u++)
++			ret = rx_unit(b, data + u * SFTL_LBA_SIZE, meta + u * SFTL_META_LBA);
++		if (!ret)
++			ret = cmd_only(b, OP_END);
++		pio_ns = ktime_to_ns(ktime_sub(ktime_get(), t_pio));
+ 	}
+ out:
+ 	ce_deselect(b);
+ 	bus_soft_reset(b);
++	read_stats_pio_ns += pio_ns;
++	read_stats_total_ns += ktime_to_ns(ktime_sub(ktime_get(), t_all));
++	read_stats_pages++;
+ 	return ret;
+ }
+ 
+@@ -859,6 +952,128 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(apple_ppn_read_page);
+ 
++/*
++ * Read a batch of pages, overlapping the two NAND buses (bus 0 and bus 1) so
++ * each bus's array read (tR) runs behind the other bus's PIO transfer.
++ * Any page hitting a general error or timeout is retried via apple_ppn_read_page().
++ */
++int apple_ppn_read_batch(struct apple_ppn *p, struct apple_ppn_read_req *reqs, unsigned int n)
++{
++	unsigned int i, next[NBUS] = { 0, 0 }, count[NBUS] = { 0, 0 };
++	struct apple_ppn_read_req *busy[NBUS] = { NULL, NULL };
++	ktime_t started[NBUS] = { 0, 0 };
++	bool need_retry = false;
++	int ret = 0;
++
++	if (!n)
++		return 0;
++	for (i = 0; i < n; i++) {
++		reqs[i].status = 0;
++		reqs[i].ret = -EIO;
++		count[reqs[i].bank & 1]++;
++	}
++
++	mutex_lock(&p->lock);
++	if (p->gone) {
++		mutex_unlock(&p->lock);
++		return -ENODEV;
++	}
++
++	while (!ret && (next[0] < count[0] || next[1] < count[1] || busy[0] || busy[1])) {
++		bool progress = false;
++
++		/* Kick off any idle bus first so both buses overlap tR. */
++		for (i = 0; i < NBUS; i++) {
++			const struct ppn_bus *b = &p->bus[i];
++			unsigned int k, seen = 0;
++
++			if (busy[i] || next[i] >= count[i])
++				continue;
++			for (k = 0; k < n; k++) {
++				if ((reqs[k].bank & 1) != i)
++					continue;
++				if (seen++ == next[i])
++					break;
++			}
++			ret = read_start(p, b, reqs[k].bank, reqs[k].block,
++					 reqs[k].page, reqs[k].slc);
++			if (ret) {
++				reqs[k].ret = ret;
++				need_retry = true;
++				break;
++			}
++			busy[i] = &reqs[k];
++			started[i] = ktime_get();
++			next[i]++;
++			progress = true;
++		}
++		if (ret)
++			break;
++
++		/* Drain whichever bus has finished its array read. */
++		for (i = 0; i < NBUS; i++) {
++			const struct ppn_bus *b = &p->bus[i];
++			u64 pio_ns = 0;
++			int r;
++
++			if (!busy[i])
++				continue;
++			if (!poll_ready(b)) {
++				if (ktime_us_delta(ktime_get(), started[i]) > WAIT_STATUS_US) {
++					dev_warn(p->dev, "read_batch timeout bus %u\n", i);
++					busy[i]->ret = -ETIMEDOUT;
++					need_retry = true;
++					ret = -ETIMEDOUT;
++				}
++				continue;
++			}
++			read_stats_tr_ns += ktime_to_ns(ktime_sub(ktime_get(), started[i]));
++			r = read_finish(b, busy[i]->data, busy[i]->meta,
++					&busy[i]->status, &pio_ns);
++			read_stats_pio_ns += pio_ns;
++			read_stats_total_ns += ktime_to_ns(ktime_sub(ktime_get(), started[i]));
++			read_stats_pages++;
++			if (r || (busy[i]->status & ST_GENERAL_ERR)) {
++				busy[i]->ret = r ? r : -EIO;
++				need_retry = true;
++				ret = busy[i]->ret;
++			} else {
++				busy[i]->ret = 0;
++			}
++			busy[i] = NULL;
++			progress = true;
++		}
++		if (!progress)
++			cpu_relax();
++	}
++
++	for (i = 0; i < NBUS; i++) {
++		if (busy[i]) {
++			poll_abort(&p->bus[i]);
++			ce_deselect(&p->bus[i]);
++			bus_soft_reset(&p->bus[i]);
++			busy[i] = NULL;
++		}
++	}
++	if (need_retry)
++		ppn_bringup(p);
++	mutex_unlock(&p->lock);
++
++	/* Retry any incomplete or errored items individually with full recovery. */
++	if (need_retry) {
++		for (i = 0; i < n; i++) {
++			if (reqs[i].ret == 0 && !(reqs[i].status & ST_GENERAL_ERR))
++				continue;
++			reqs[i].ret = apple_ppn_read_page(p, reqs[i].bank, reqs[i].block,
++							  reqs[i].page, reqs[i].slc,
++							  reqs[i].data, reqs[i].meta,
++							  &reqs[i].status);
++		}
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(apple_ppn_read_batch);
++
+ #ifdef SFTL_NO_WRITE
+ /* The read-only build carries no program or erase sequence at all. */
+ int apple_ppn_erase(struct apple_ppn *p, unsigned int bank, unsigned int block)
+diff --git c/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.h w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.h
+index 85f163e..80e56a9 100644
+--- c/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.h
++++ w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_ppn.h
+@@ -27,9 +27,22 @@ void apple_ppn_put(struct apple_ppn *ppn);
+ bool apple_ppn_write_allowed(struct apple_ppn *ppn);
+ void apple_ppn_geometry(struct apple_ppn *ppn, struct apple_ppn_geo *geo);
+ 
++struct apple_ppn_read_req {
++	unsigned int bank;
++	unsigned int block;
++	unsigned int page;
++	bool slc;
++	u8 *data;
++	u8 *meta;
++	u8 status;
++	int ret;
++};
++
+ int apple_ppn_read_page(struct apple_ppn *ppn, unsigned int bank,
+ 			unsigned int block, unsigned int page, bool slc,
+ 			u8 *data, u8 *meta, u8 *status);
++int apple_ppn_read_batch(struct apple_ppn *ppn,
++			 struct apple_ppn_read_req *reqs, unsigned int n);
+ int apple_ppn_erase(struct apple_ppn *ppn, unsigned int bank,
+ 		    unsigned int block);
+ int apple_ppn_program(struct apple_ppn *ppn, const struct sftl_prog *pages,
