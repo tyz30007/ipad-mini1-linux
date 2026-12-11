@@ -19,7 +19,7 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 | [`docs/performance-evaluation.md`](docs/performance-evaluation.md) | Full CPU, SGX543MP2 GPU, RAM/cache, ZRAM, and Apple PPN NAND/UBIFS benchmark methodology and verified before/after results (`docs/p105-bench.c` included). |
 | [`patches/apple_mtd-perf.patch`](patches/apple_mtd-perf.patch) | Lazy read-only bad-block scan (~8 s faster kexec loader attach) + 4-slot (64 KiB) zero-copy LRU page read cache for `apple_mtd.c` (**4.7×–8.3× faster UBIFS cold reads**, bitflip-safe, invalidated on write/erase). |
 | [`stage4-scripts/`](stage4-scripts/) | Slim kexec loader (`loader-build-slim.sh`, 4.7 MiB XZ), trimmed real kernel (`realslim-build.sh`, 8.6 MiB XZ), and automated end-to-end boot timing harness (`loader-prod-test.sh`). |
-| [`pico-boot/`](pico-boot/) | Raspberry Pi Pico (`RP2040`, 16 MiB flash) flash-store packager (`pico-store.py`) and verification tests for packing `iBSS`, `iBEC`, and `loader-boot-slim` into a `5.1 MiB` UF2 at flash `+1 MiB`. |
+| [`pico-boot/`](pico-boot/) | **PC-less single-Pico (`RP2040`, 16 MiB flash) boot firmware & packager:** TinyUSB Host + direct RP2040 `EPX` bulk OUT uploader (`p105_uploader.c`, ~6 s `4.95 MiB` upload), `+256 KiB` slot linker script (`memmap_slot1.ld`), unified 3-part UF2 packager + simulator (`pico-unified.py`), and `5.1 MiB` flash-store packager (`pico-store.py`). |
 | [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme` with Omarchy `colors.toml` support, `p105-sync`, `p105-menu`, `p105-osk-auto.c`, `p105-taskmgr.c`, `p105-taskmgr-ui`, and XBM titlebar buttons). |
 
 ### Omarchy `colors.toml` Themes, Matching Wallpapers & Host Sync (`p105-theme` + `p105-sync`)
@@ -35,7 +35,17 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 - **Process-family freeze/resume:** Uses `pidfd_open` + `pidfd_send_signal` (verified against `/proc/<pid>/stat` starttime to prevent PID-reuse races) to freeze whole app process trees so idle pages compress cleanly into LZ4 `zram0`.
 - **Automatic memory-pressure watchdog:** Auto-freezes the largest unfocused user app under sustained RAM pressure, auto-resumes one by one after 10 s of healthy RAM, and kills only as a last resort when both RAM and swap are nearly exhausted.
 - **Optional auto-freeze on minimize & screen blank (`p105-taskmgr freeze-idle on|off`):** Opt-in mode (also toggleable from `p105-taskmgr-ui`) that freezes apps 3 s after all of their windows are minimized (e.g. Home-button iconify) and freezes user apps when the backlight blanks (`bl_power != 0`), thawing them automatically on unminimize/unblank without disturbing manual or RAM-pressure pauses.
-- **Event-driven Waybar status:** Updates `#custom-taskmgr` via `SIGRTMIN+9` only when state changes (zero idle polling; suppressed while screen is blanked).
+- **Event-driven Waybar status:** Updates `#custom-taskmgr` via `SIGRTMIN+9` (musl `35+9 = 44`, guarded by `/proc/<pid>/status` `SigCgt` so `waybar` is never signaled before it finishes registering its RT signal handler at cold boot).
+
+### PC-less Single-Pico Cold Boot (`pico-boot/p105_uploader.c` + `pico-unified.py`)
+
+Verified live on `iPad2,5` (`P105AP`) with a single 16 MiB RP2040 Pico, Y-cable, and zero PC:
+
+- **Flash layout on one 16 MiB RP2040:**
+  - **`0x10000000` (Slot 0, `40 KiB`):** `8942.uf2` (`picom8`), patched at `0x10001078` (`bl 0x10009c00`) to a 120-byte ARMv6-M handoff stub that disables the 10 s RP2040 watchdog, halts Core 1 (`PSM->FRCE_OFF`), resets `USBCTRL`, clears SysTick/NVIC, points `SCB->VTOR` to `0x10040100`, and boots Slot 1 as soon as `checkm8` is detected in the DFU serial string.
+  - **`0x10040000` (Slot 1, `40 KiB`):** `p105_uploader_slot1` (`memmap_slot1.ld`) — verifies header CRC-32 and per-item SHA-256 of the `+1 MiB` store, runs `boot_pwned(iBSS)` → `send_dfu(iBEC)` (with 12-byte `UFD` suffix, un-inverted CRC-32, and real RP2040 SE0 bus reset via `USB_SIE_CTRL_RESET_BUS_BITS`) → Recovery bulk upload on EP `0x04`.
+  - **`0x10100000` (Store, `5.1 MiB`):** `P105BOOT` store (`iBSS.patched`, `iBEC.patched.autogo.dfu`, `loader-boot-slim/staging-bundle.bin`, `staging-loader.bin`).
+- **Fast RP2040 `EPX` bulk OUT (~14× speedup):** TinyUSB's RP2040 host controller routes non-EP0 bulk endpoints through the 1 ms interrupt-endpoint engine (`64 KB/s`, ~75 s for `4.95 MiB`). `p105_uploader.c` drives EP `0x04` directly via RP2040 `EPX` (`SIE_CTRL_START_TRANS`), streaming `4.95 MiB` in **~6 seconds** before `iBEC` `autogo` launches the slim `kexec` loader and UBIFS Linux root.
 
 ---
 

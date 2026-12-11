@@ -614,10 +614,41 @@ static int scan_procs(struct proc_info *procs, int maxn, const char *focused_app
 
 /* ---- Waybar event-driven notification ------------------------------------ */
 
+static int proc_catches_signal(pid_t pid, int sig)
+{
+	char path[64], line[128];
+	FILE *f;
+	unsigned long long mask = 0;
+
+	if (sig <= 0 || sig > 64)
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "SigCgt:", 7) == 0) {
+			mask = strtoull(line + 7, NULL, 16);
+			break;
+		}
+	}
+	fclose(f);
+	return ((mask >> (sig - 1)) & 1ULL) != 0;
+}
+
+static int waybar_rt_signal(void)
+{
+	/* Alpine/musl waybar uses SIGRTMIN=35; static glibc builds have SIGRTMIN=34. */
+	if (access("/lib/ld-musl-armhf.so.1", F_OK) == 0)
+		return 35 + 9;
+	return WAYBAR_SIGNAL;
+}
+
 static void signal_waybar_if_awake(void)
 {
 	DIR *d = opendir("/proc");
 	struct dirent *e;
+	int sig = waybar_rt_signal();
 
 	if (!d)
 		return;
@@ -628,8 +659,9 @@ static void signal_waybar_if_awake(void)
 			continue;
 		pid = (pid_t)atoi(e->d_name);
 		if (read_proc_stat(pid, NULL, &state, NULL, NULL, comm, sizeof(comm)) == 0 &&
-		    strcmp(comm, "waybar") == 0 && state != 'T') {
-			kill(pid, WAYBAR_SIGNAL);
+		    strcmp(comm, "waybar") == 0 && state != 'T' &&
+		    proc_catches_signal(pid, sig)) {
+			kill(pid, sig);
 		}
 	}
 	closedir(d);
