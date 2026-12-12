@@ -1,0 +1,119 @@
+commit 9143ca925446d3e72e3bfe58e0db17d2fbcfb443
+Author: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date:   Sat Dec 12 15:23:23 2026 +1100
+
+    a5: port OrchardLinux apple-vxd VXD390 H.264 decoder to S5L8942X
+
+diff --git a/devices/a5/config/p105ap.config b/devices/a5/config/p105ap.config
+index 1c8d77d..71d7f86 100644
+--- a/devices/a5/config/p105ap.config
++++ b/devices/a5/config/p105ap.config
+@@ -404,6 +404,7 @@ CONFIG_MEDIA_PLATFORM_SUPPORT=y
+ CONFIG_VIDEO_DEV=y
+ CONFIG_V4L_PLATFORM_DRIVERS=y
+ CONFIG_VIDEO_APPLE_H4ISP=y
++CONFIG_VIDEO_APPLE_VXD=y
+ 
+ # ---- zram swap (compressed RAM, zero NAND wear on 512 MiB) ----------------
+ CONFIG_SWAP=y
+diff --git a/devices/a5/dts/p105ap.dts b/devices/a5/dts/p105ap.dts
+index 64f1150..35148d9 100644
+--- a/devices/a5/dts/p105ap.dts
++++ b/devices/a5/dts/p105ap.dts
+@@ -850,6 +850,26 @@
+             clock-output-names = "isp_ps";
+         };
+ 
++        /* HPERF-NRT (device-clocks id 43, power-state index 0x0b, 0x3f10102c)
++         * and VDEC (id 94, index 0x0c, 0x3f101030): the video decoder's parent
++         * and block power states.  iBoot leaves both off (0x300) and
++         * HPERF-NRT-CLK (0x3f100078) running. */
++        hperf_nrt_ps: hperf-nrt-ps@f10102c {
++            compatible = "apple,s5l8940x-pmgr-clk-gate";
++            #clock-cells = <0>;
++            reg = <0xf10102c 0x4>;
++            clocks = <&refclk24mhz>;
++            clock-output-names = "hperf_nrt_ps";
++        };
++
++        vdec_ps: vdec-ps@f101030 {
++            compatible = "apple,s5l8940x-pmgr-clk-gate";
++            #clock-cells = <0>;
++            reg = <0xf101030 0x4>;
++            clocks = <&hperf_nrt_ps>;
++            clock-output-names = "vdec_ps";
++        };
++
+         /* The speakers' power states: MCA (device-clocks id 47, index 0x50)
+          * and I2S1 (id 116, index 0x29).  s5l-audio enables them. */
+         mca_ps: mca-ps@f101140 {
+@@ -906,6 +926,18 @@
+             apple,brn-31195;
+         };
+ 
++        /* PowerVR VXD390 (MSVDX) H.264 hardware decoder (ADT /arm-io/vxd,
++         * "vxd,s5l8940x", IRQ 50, vxd-version 2, h264-playback-level 41).
++         * Uses the same FSA MTX firmware (apple/vxd390-fsa.bin) as A6. */
++        vxd: video-decoder@8100000 {
++            compatible = "apple,s5l8940x-vxd";
++            reg = <0x8100000 0x100000>;
++            interrupts = <50>;
++            clocks = <&hperf_nrt_ps>, <&vdec_ps>;
++            clock-names = "hperf_nrt", "vdec";
++            firmware-name = "apple/vxd390-fsa.bin";
++        };
++
+         i2c0: i2c@3200000 {
+             /* This is Apple's I2C block (REG_SMSTA / REG_MRXFIFO / REG_FIFOLVL),
+              * not a Samsung one.  The node used to say "...-samsung-i2c", which
+diff --git a/devices/a5/patches/files/drivers/media/platform/apple/Kconfig b/devices/a5/patches/files/drivers/media/platform/apple/Kconfig
+index 363086f..c0f9fe4 100644
+--- a/devices/a5/patches/files/drivers/media/platform/apple/Kconfig
++++ b/devices/a5/patches/files/drivers/media/platform/apple/Kconfig
+@@ -16,3 +16,5 @@ config VIDEO_APPLE_H4ISP
+ 	  cameras of the iPad 2 and the iPad mini 1 and writes YUYV frames.  Two V4L2 capture
+ 	  devices, one a camera.  Needs apple/h4isp-firmware.bin and the
+ 	  sensors' set-files from iOS.
++
++source "drivers/media/platform/apple/vxd/Kconfig"
+diff --git a/devices/a5/patches/files/drivers/media/platform/apple/Makefile b/devices/a5/patches/files/drivers/media/platform/apple/Makefile
+index 988b6f7..40b3e6e 100644
+--- a/devices/a5/patches/files/drivers/media/platform/apple/Makefile
++++ b/devices/a5/patches/files/drivers/media/platform/apple/Makefile
+@@ -1,2 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_VIDEO_APPLE_H4ISP) += apple-h4isp.o
++obj-$(CONFIG_VIDEO_APPLE_VXD) += vxd/
+--- /home/malc/.gemini/antigravity-cli/brain/edf574f7-4bf9-4cef-9f03-058d45b31d79/scratch/orchard-vxd/drivers/media/platform/apple/vxd/apple-vxd-core.c	2026-12-12 12:19:10.469027593 +1100
++++ /home/malc/ipad-mini1/cascadia-main/devices/a5/patches/files/drivers/media/platform/apple/vxd/apple-vxd-core.c	2026-12-12 12:23:14.233022194 +1100
+@@ -547,6 +547,22 @@
+ };
+ 
+ /*
++ * A5 (S5L8940X/S5L8942X): same VXD390 MSVDX core and FSA firmware as A6,
++ * H.264 4:2:0 8-bit up to level 4.1 (ADT h264-playback-level 0x29), no HEVC,
++ * ADT vxd-version 2.
++ */
++static const struct apple_vxd_variant s5l8940x_vxd_variant = {
++	.family		= APPLE_VXD_FAMILY_MSVDX,
++	.regs		= &msvdx_vxd_regs,
++	.fw_name	= APPLE_VXD390_FW_NAME,
++	.vxd_version	= 2,
++	.num_gart_pts	= 0x80,
++	.va_start	= 0x1000,
++	.va_end		= 0x20000000,
++	.pipes		= 1,
++};
++
++/*
+  * A6: one pipe, H.264 4:2:0 8-bit up to level 4.1 (ADT
+  * h264-playback-level 0x29), no HEVC.  The GART backs 0x80 page tables,
+  * and the IORangeAllocator of AppleVXD390_initGART hands out
+@@ -621,6 +637,7 @@
+ };
+ 
+ static const struct of_device_id apple_vxd_of_match[] = {
++	{ .compatible = "apple,s5l8940x-vxd", .data = &s5l8940x_vxd_variant },
+ 	{ .compatible = "apple,s5l8950x-vxd", .data = &s5l8950x_vxd_variant },
+ 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
+ 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },

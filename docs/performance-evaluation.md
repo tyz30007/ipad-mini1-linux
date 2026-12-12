@@ -213,6 +213,42 @@ Per-phase instrumentation in `apple_ppn.c` showed **85% of every NAND read** at 
 - **Boot attach scan (`apple_ppn_read_batch()` + `mtd_confirm=ubi-fast`):** `apple_mtd` page-0 scan dropped from **`6.48 s` → `0.59 s`** (**11× faster**), cutting real-kernel time to `P105 NAND: full root` from **`13.28 s` → `7.27 s`** (**−6.01 s**).
 - **Clean shutdown (`p105_down()`):** Added post-`SIGKILL` settle + 4-retry `mount -o remount,ro /` loop so UBIFS commits cleanly without triggering `UBIFS: recovery needed` (`~1.0 s`) on the next boot.
 - **Hardware BBT polarity (`FEAT_BAD_BLOCK`, `0x84 | cau<<8`):** Confirmed **active-low (`1` = good, `0` = bad)** — `0`-bit counts `(2, 3, 0, 1)` across `(bus0/cau0, bus0/cau1, bus1/cau0, bus1/cau1)` match VFL bad blocks 1:1.
-- **Bonus stability fix (`apple_sgx_drm.c`):** Fixed a `kref` use-after-free in `sgx_job_push()` / `sgx_ioctl_submit()` where `drm_sched_entity_push_job()` could free `job` & `job->bos` before `dma_resv_add_fence()`, `drm_gem_unlock_reservations()`, and `drm_syncobj_replace_fence()` finished, and moved fallible `dma_resv_reserve_fences()` / `drm_sched_job_add_implicit_dependencies()` before `drm_sched_job_arm()`.
+- **Bonus stability fix (`apple_sgx_drm.c`, [PR #106](https://github.com/rzxvx/Project-Cascadia/pull/106)):** Fixed a `kref` use-after-free in `sgx_job_push()` / `sgx_ioctl_submit()` where `drm_sched_entity_push_job()` could free `job` & `job->bos` before `dma_resv_add_fence()`, `drm_gem_unlock_reservations()`, and `drm_syncobj_replace_fence()` finished, and moved fallible `dma_resv_reserve_fences()` / `drm_sched_job_add_implicit_dependencies()` before `drm_sched_job_arm()`.
+
+---
+
+## 8. H2FMI CDMA DMA Page Reads (`#37 SMP PREEMPT`)
+
+Inspired by [`OrchardLinux/linux#373`](https://github.com/OrchardLinux/linux/pull/373), implemented guarded Apple CDMA (`cdma-version 3`, `0x37000000`) page reads in `apple_ppn.c` (`apple_ppn.dma=1`) using the static DMA table verified from `iBEC.dec` (`0x9ff42110`):
+- **Channel mapping:** `FMI0_DATA` (`0x31200014`) → **ch 5, req 0**; `FMI1_DATA` (`0x31300014`) → **ch 7, req 2** (`CDMA_ATTR_CSR = 0x02`, `CDMA_ATTR_RX = 0x02`, `DAR & 0x00ffffff`, `devm_ioremap` shared cleanly with `s5l-audio`).
+- **Auto-verification guard:** First 64 reads per bus cross-checked byte-for-byte against PIO with automatic PIO fallback on mismatch (`128/128` pages verified, `dma_fallbacks=0`, 32 MiB & 64 MiB golden SHA-256 PASS, 0 ECC/CRC errors).
+
+| Workload | PIO (`#36`, `0x20210`) | CDMA DMA (`#37`, `dma=1`, `0x20210`) | Gain |
+|---|---:|---:|---:|
+| **Raw `/dev/mtd0` 32 MiB read** | 13.11 MiB/s (`939 µs` PIO) | **15.53 MiB/s** (`740 µs` DMA; **18.50 MiB/s** at `0x20110`) | **+18.5% (+63% vs stock PIO)** |
+| **UBIFS cold read `libgallium` (16.9 MiB)** | 0.67 s (`25.3 MiB/s`) | **0.64 s (`26.4 MiB/s`)** | **11.1× vs `#30`** |
+| **UBIFS cold read `/boot/zImage` (8.6 MiB)** | 0.71 s (`12.1 MiB/s`) | **0.59 s (`14.6 MiB/s`)** | **+20% (8.4× vs `#30`)** |
+| **Cold small-file read (`100× .so`, 29.9 MiB)** | 2.29 s | **2.01 s** | **+14% (7.4× vs `#30`)** |
+
+---
+
+## 9. VXD390 Hardware H.264 Decoding (`#38 SMP PREEMPT`)
+
+Ported the `apple-vxd` stateless V4L2 H.264 decoder from [`OrchardLinux/linux#374`](https://github.com/OrchardLinux/linux/pull/374) to `S5L8942X` (`apple,s5l8940x-vxd`, ADT `vxd-version = 2`, `h264-playback-level = 41`):
+- **Hardware & clocks:** MMIO `0x38100000` (`0x100000`), AIC IRQ 50, PMGR PS gates `hperf_nrt_ps` (`0x3f10102c`) → `vdec_ps` (`0x3f101030`, parented to `hperf_nrt_ps`), `HPERF-NRT-CLK` (`0x3f100078`) left enabled (`0xa0000013`) by iBoot.
+- **Core identity & firmware:** Probed `VXD390: 0x630 0x3039bc7, 0x640 0x30007`; uses `apple/vxd390-fsa.bin` (`REL_1472.1_10__FSA`, 40,960 bytes, SHA-256 `ff9316ce892c5ce31627dcb44963ff9f914d2d664cb4ac06319f76a1866bb82e`) extracted from the A5 iOS 8.4.1 `kernelcache.12H321.macho` (byte-for-byte identical to A6).
+- **Verified live on `/dev/video2` + `/dev/media0` (0 errors, 600+ clean AIC IRQ 50 completions, runtime PM drops both PS gates to `0x300` after 1 s idle and cold-boots cleanly on wake):**
+
+| Test Stream | Consumer | Bit-Exact NV12 vs `ffmpeg` | Throughput | Frame Time |
+|---|---|---|---:|---:|
+| `256×256` Baseline L3.0 (300 frames) | Direct V4L2 stateless | SHA-256 `95561557...8acc3f75` (**MATCH**) | **891.6 fps** | `1.12 ms` |
+| `1280×720` High L4.1 IDR (150 frames) | Direct V4L2 stateless | SHA-256 `b57522f8...f5d89be1` (**MATCH**) | **132.7 fps** | `7.53 ms` |
+| `1280×720` High L4.1 **I+P+B** (300 frames) | GStreamer `v4l2slh264dec` | MD5 `a8c9348d...5588ee38` (**MATCH**) | **152.0 fps** | `6.58 ms` |
+| `1920×1080` High L4.1 IDR (75 frames) | Direct V4L2 stateless | SHA-256 `96f72598...e739296b` (**MATCH**) | **63.3 fps** | `15.80 ms` |
+| `1280×720` High L4.1 I+P+B (30 fps) | `v4l2slh264dec ! glimagesink` | Live Wayland playback on SGX543MP2 (`labwc`) | Realtime 720p30 | — |
+
+> [!NOTE]
+> Multi-reference 1080p I+P+B clips in GStreamer allocate 8+ contiguous capture + colocated-MB DMA buffers (~40+ MiB aligned), which exceeds the default `64 MiB` CMA pool when SGX is active (~9 MiB used). Passing `cma=96M` on the kernel command line provides headroom for multi-ref 1080p in GStreamer.
+
 
 
