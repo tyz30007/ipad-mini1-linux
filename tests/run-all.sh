@@ -36,9 +36,10 @@ run_branch_test() {
     local branch="$1"
     local test_rel="$2"
     local label="$3"
+    local workdir="${4:-devices/a5}"
     git -C "$PR_REPO" worktree add --detach "$TMPDIR/wt" "$branch" >/dev/null 2>&1
     echo "--> [$label] $branch : $test_rel"
-    (cd "$TMPDIR/wt/devices/a5" && python3 "$test_rel")
+    (cd "$TMPDIR/wt/$workdir" && python3 "$test_rel")
     git -C "$PR_REPO" worktree remove --force "$TMPDIR/wt" >/dev/null 2>&1
 }
 
@@ -46,12 +47,14 @@ if [ "$RUN_HOST" = 1 ]; then
     echo "===================================================================="
     echo "  Tier 1 — Host Regression & Unit Suite ($PR_REPO)"
     echo "===================================================================="
-    run_branch_test a5-s2idle-standby tests/test-s2idle-patch.py       "PR #94 "
-    run_branch_test a5-zram-preempt   tests/test-zram-stage2.py        "PR #93 "
-    run_branch_test a5-cpufreq-dvfs   tests/test-cpufreq-dwi-cleanup.py "PR #110"
-    run_branch_test a5-m2scaler       tests/test-m2scaler-crop.py      "PR #111"
-    run_branch_test a5-m2scaler       tests/test-m2scaler-csc.py       "PR #111"
-    echo "  ALL 5 HOST REGRESSION TESTS PASSED"
+    run_branch_test a5-s2idle-standby tests/test-s2idle-patch.py             "PR #94 "
+    run_branch_test a5-s2idle-standby devices/a5/tests/test-p105-standby.py  "PR #94 " "."
+    run_branch_test a5-zram-preempt   tests/test-zram-stage2.py              "PR #93 "
+    run_branch_test a5-cpufreq-dvfs   tests/test-cpufreq-dwi-cleanup.py      "PR #110"
+    run_branch_test a5-m2scaler       tests/test-m2scaler-crop.py            "PR #111"
+    run_branch_test a5-m2scaler       tests/test-m2scaler-csc.py             "PR #111"
+    run_branch_test a5-m2scaler       tests/test-m2scaler-ratio.py           "PR #111"
+    echo "  ALL 7 HOST REGRESSION TESTS PASSED"
 fi
 
 if [ "$RUN_HW" = 1 ]; then

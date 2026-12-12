@@ -19,10 +19,12 @@ Two-tier test suite covering the upstream PR fixes (`#93`, `#94`, `#108`, `#110`
 
 ### Tier 1 — Host Regression Tests (in `Project-Cascadia/devices/a5/tests/`)
 - **`test-s2idle-patch.py`** (`PR #94`): `0014-cpuidle-apple-s5l-s2idle.patch` apply/reverse byte-identical round-trip against Linux v6.12 + `p105ap.config` contradiction check.
-- **`test-zram-stage2.py`** (`PR #93`): 8 POSIX `sh` cases on the live zram block from `p105-stage2` (failure logging, guarded reset on idle device, untouched active/pre-initialized devices, unreadable `/proc/swaps`).
-- **`test-cpufreq-dwi-cleanup.py`** (`PR #110`): 7 mocked C probe/remove cases under `-Wall -Wextra -Werror` verifying original `D1946_DWI_BUCK0_EN` restoration before `put_device()`.
+- **`test-p105-standby.py`** (`PR #94`): 9 regression cases on `p105-standby` (duplicate `enter`, CPU1 state preservation, stale wake workers, busy-lock timeout).
+- **`test-zram-stage2.py`** (`PR #93`): 10 POSIX `sh` cases on the live zram block from `p105-stage2` (failure logging, guarded reset on idle device, untouched active/pre-initialized devices, unreadable `/proc/swaps`, injected `awk` exit-code failures).
+- **`test-cpufreq-dwi-cleanup.py`** (`PR #110`): 11 mocked C probe/remove/timeout cases under `-Wall -Wextra -Werror` verifying original `D1946_DWI_BUCK0_EN` restoration and post-send DWI timeout safety.
 - **`test-m2scaler-crop.py`** (`PR #111`): 28,908 extent requests and V4L2 OUTPUT selection contract checks.
 - **`test-m2scaler-csc.py`** (`PR #111`): 8 Q3.9 CSC matrices (2,040 samples + full 0..255 gray ramp) against V4L2 Rec. 601 / Rec. 709 reference equations (`max_err <= 1`).
+- **`test-m2scaler-ratio.py`** (`PR #111`): checks 19-bit ratio overflow rejection (`-ERANGE`) in both `STREAMON` orders including padded crop.
 
 ### Tier 2 — Live Hardware Verification & A/B Suite (`p105-hw-verify.py`)
 1. **Kernel & Driver Health:** verifies `apple-vxd`, `apple-m2scaler`, `apple-s5l8940x-cpufreq`, and active LZ4 `zram0`.
