@@ -10,6 +10,8 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 - **[PR #94](https://github.com/rzxvx/Project-Cascadia/pull/94)** — `a5`: `s2idle` suspend/resume (ported from `OrchardLinux/linux#161`), `p105-standby`, and idle auto-dim/blank
 - **[PR #95](https://github.com/rzxvx/Project-Cascadia/pull/95)** — `a5 desktop`: Zero-fork C `autorotate`, Home button `uinput` (`XF86HomePage`), bottom-edge swipe-up OSK, and zero-dependency Wayland `zwp_input_method_v2` auto-OSK (`osk-auto.c`)
 - **[PR #106](https://github.com/rzxvx/Project-Cascadia/pull/106)** — `a5/sgx`: Fix `apple_sgx_job` `kref` use-after-free and `drm_sched_job_arm()` ordering in `apple_sgx_drm.c`
+- **[PR #108](https://github.com/rzxvx/Project-Cascadia/pull/108)** — `a5`: Port `apple-vxd` VXD390 stateless V4L2 H.264 decoder to `S5L8942X` (from `OrchardLinux/linux#374`; **152 fps** 720p I+P+B, **63 fps** 1080p, bit-exact)
+- **[PR #109](https://github.com/rzxvx/Project-Cascadia/pull/109)** — `a5 ppn`: Guarded opt-in H2FMI CDMA DMA page reads (`apple_ppn.dma=1`, ch5/req0 + ch7/req2, 64-page/bus PIO cross-check)
 
 ---
 
