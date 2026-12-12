@@ -12,6 +12,8 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 - **[PR #106](https://github.com/rzxvx/Project-Cascadia/pull/106)** — `a5/sgx`: Fix `apple_sgx_job` `kref` use-after-free and `drm_sched_job_arm()` ordering in `apple_sgx_drm.c`
 - **[PR #108](https://github.com/rzxvx/Project-Cascadia/pull/108)** — `a5`: Port `apple-vxd` VXD390 stateless V4L2 H.264 decoder to `S5L8942X` (from `OrchardLinux/linux#374`; **152 fps** 720p I+P+B, **63 fps** 1080p, bit-exact)
 - **[PR #109](https://github.com/rzxvx/Project-Cascadia/pull/109)** — `a5 ppn`: Guarded opt-in H2FMI CDMA DMA page reads (`apple_ppn.dma=1`, ch5/req0 + ch7/req2, 64-page/bus PIO cross-check)
+- **[PR #110](https://github.com/rzxvx/Project-Cascadia/pull/110)** — `a5`: S5L8940X/S5L8942X `cpufreq` + DWI Buck 0 hardware DVFS driver (`500/1000 MHz`, `900/1125 mV`, **−67% / −930 mW** CPU draw at 500 MHz)
+- **[PR #111](https://github.com/rzxvx/Project-Cascadia/pull/111)** — `a5`: `apple-m2scaler` V4L2 M2M hardware CSC & polyphase scaler (**135.9 fps** 720p→720p BGRx, **168.8 fps** 720p→576p, **93.7 fps** zero-copy DMABUF H.264 decode+convert)
 
 ---
 
@@ -22,6 +24,8 @@ All **iOS-safe, general-purpose improvements** from this work have been submitte
 | [`docs/performance-evaluation.md`](docs/performance-evaluation.md) | Full CPU, SGX543MP2 GPU, RAM/cache, ZRAM, and Apple PPN NAND/UBIFS benchmark methodology and verified before/after results (`docs/p105-bench.c` included). |
 | [`patches/apple_mtd-perf.patch`](patches/apple_mtd-perf.patch) | Guarded H2FMI CDMA DMA page reads (`apple_ppn.dma=1`, ch5/req0 + ch7/req2, 64-page/bus PIO cross-check, inspired by `OrchardLinux/linux#373`), dual-bus overlapped `apple_ppn_read_batch()`, reads-only `IF_CTRL` timing override (`0x20210`), `mtd_confirm=ubi-fast` (`6.48 s → 0.59 s` boot scan), and 64-slot (`1 MiB`) tunable LRU page read cache for `apple_mtd.c` (**up to 11.1× faster UBIFS cold reads**). |
 | [`patches/apple-vxd-a5-wiring.patch`](patches/apple-vxd-a5-wiring.patch) | Apple A5 (`S5L8942X`) device-tree (`hperf_nrt_ps` `0xf10102c`, `vdec_ps` `0xf101030`, `vxd@8100000` IRQ 50), Kconfig/Makefile, and `apple,s5l8940x-vxd` variant delta for porting [`OrchardLinux/linux#374`](https://github.com/OrchardLinux/linux/pull/374) `apple-vxd` VXD390 stateless V4L2 H.264 decoder (**152 fps 720p I+P+B**, **63 fps 1080p**, bit-exact NV12). |
+| [`patches/apple_mtd-reserved.patch`](patches/apple_mtd-reserved.patch) | Opt-in `apple_ftl.mtd_reserved=1` support in `apple_mtd.c` exposing the 6 unused `0xbff0` VFL reserved SLC blocks (`12 MiB`, zero overlap with `ubi0:rootfs`) as secondary `/dev/mtd1` (`"apple-nand-reserved"`) for on-device boot-slot updates. |
+| [`m1n1-stage1/`](m1n1-stage1/) | **Bare-metal `m1n1`-style ARMv7 stage-1 bootloader (`8.6 KiB`):** Replaces the `4.95 MiB` slim-Linux `kexec` loader with a strictly read-only H2FMI PPN PIO loader (`start.S`, `stage1.c`, `ppn_ro.c`, `sha256.c`), boot-slot packer/updater (`pack-boot-slot.py`, `update-boot-slot.sh`), and `928 KiB` unified Pico UF2 builder (`build-pico-uf2.py` — fits on a standard **2 MiB** Pico!). |
 | [`stage4-scripts/`](stage4-scripts/) | Slim kexec loader (`loader-build-slim.sh`, 4.7 MiB XZ), trimmed real kernel (`realslim-build.sh`, 8.6 MiB XZ), and automated end-to-end boot timing harness (`loader-prod-test.sh`). |
 | [`pico-boot/`](pico-boot/) | **PC-less single-Pico (`RP2040`, 16 MiB flash) boot firmware & packager:** TinyUSB Host + direct RP2040 `EPX` bulk OUT uploader (`p105_uploader.c`, ~6 s `4.95 MiB` upload), `+256 KiB` slot linker script (`memmap_slot1.ld`), unified 3-part UF2 packager + simulator (`pico-unified.py`), and `5.1 MiB` flash-store packager (`pico-store.py`). |
 | [`labwc-touch-ui/`](labwc-touch-ui/) | Touch-friendly `labwc` + `waybar` (58 px) + `fuzzel` + `foot` + `wvkbd-mobintl` UI layer (`p105-theme` with Omarchy `colors.toml` support, `p105-sync`, `p105-menu`, `p105-osk-auto.c`, `p105-taskmgr.c`, `p105-taskmgr-ui`, and XBM titlebar buttons). |
@@ -51,21 +55,34 @@ Verified live on `iPad2,5` (`P105AP`) with a single 16 MiB RP2040 Pico, Y-cable,
   - **`0x10100000` (Store, `5.1 MiB`):** `P105BOOT` store (`iBSS.patched`, `iBEC.patched.autogo.dfu`, `loader-boot-slim/staging-bundle.bin`, `staging-loader.bin`).
 - **Fast RP2040 `EPX` bulk OUT (~14× speedup):** TinyUSB's RP2040 host controller routes non-EP0 bulk endpoints through the 1 ms interrupt-endpoint engine (`64 KB/s`, ~75 s for `4.95 MiB`). `p105_uploader.c` drives EP `0x04` directly via RP2040 `EPX` (`SIE_CTRL_START_TRANS`), streaming `4.95 MiB` in **~6 seconds** before `iBEC` `autogo` launches the slim `kexec` loader and UBIFS Linux root.
 
+### Bare-Metal `m1n1`-Style Stage-1 Bootloader (`m1n1-stage1/`)
+
+Live-boot verified on `iPad2,5` (`P105AP`) — eliminates the `4.95 MiB` slim-Linux `kexec` intermediate kernel completely:
+
+- **`8.6 KiB` (`8,824 B`) read-only ARMv7 loader (`p105-stage1.bin`):** `iBEC` `autogo` jumps straight to `0x80000000` after a single `<32 KiB` USB transfer from the Pico. `ppn_ro.c` contains only read/ID/param/power-state PPN opcodes (no program/erase opcodes exist in the binary).
+- **`928 KiB` unified Pico UF2 (`build-pico-uf2.py`):** Shrinks the entire 3-part unified Pico image (`8942_chained` + `p105_uploader_slot1` + `iBSS` + `iBEC` + `p105-stage1.bin`) from **`11 MiB` → `928 KiB` (12× smaller)** — the `P105BOOT` store is only `384 KiB`, fitting easily on a standard **2 MiB** Raspberry Pi Pico!
+- **SHA-256-verified `P105SL01` boot slot in unused `0xbff0` SLC blocks:** Reads `zImage`, `p105.dtb`, `overlay`, and `cmdline` (`9.41 MiB` for kernel `#43`) straight from the 6 unused `0xbff0` VFL reserved SLC blocks (`12 MiB`, completely outside `ubi0:rootfs`), verifies SHA-256 before jumping, patches `/chosen/{bootargs,linux,initrd-start,linux,initrd-end}`, flushes L1 + PL310 L2 caches, and boots Linux directly (`6.33 s` to mounted UBIFS rootfs).
+- **Zero-reflash kernel updates on-device:** Updating `/boot` and running `/usr/local/bin/update-boot-slot` temporarily attaches `/dev/mtd1` (`apple_ftl.mtd_reserved=1`), packs and flashes the new `P105SL01` slot, verifies the read-back SHA-256, and detaches `/dev/mtd1` — no Pico reflashing ever needed.
+
 ---
 
 ## Headline Verified Results (`iPad2,5` / `P105AP`)
 
-| Metric | Baseline (`#30`) | Optimized (`#37/#38 SMP PREEMPT` + CDMA + `0x20210` + `64-slot`) | Gain |
+| Metric | Baseline (`#30`) | Optimized (`#43 SMP PREEMPT` + DVFS + M2Scaler + Bare-Metal Stage-1) | Gain |
 |---|---:|---:|---:|
+| **Stage-1 Pico payload / Unified UF2** | `4.95 MiB` slim-Linux / `11 MiB` UF2 | **`8.6 KiB` bare-metal / `928 KiB` UF2** (fits 2 MiB Pico) | **560× / 12× smaller** |
+| **A5 CPU power @ 500 MHz (DWI DVFS)** | `331 mA` (`1.39 W` @ 1000 MHz / 1125 mV) | **`109 mA` (`0.46 W` @ 500 MHz / 900 mV)** | **−67% (−930 mW)** |
 | **Raw `/dev/mtd0` seq read** | 9.55 MiB/s (PIO `0x23210`) | **15.53 MiB/s** (`dma=1` `0x20210`, **18.50 MiB/s** at `0x20110`) | **+63% (+94% at `0x20110`)** |
 | **UBIFS cold read (`libgallium` 16.9 MiB ELF)** | 2.38 MiB/s (`7.11 s`) | **26.4 MiB/s (`0.64 s`)** | **11.1× faster** |
 | **UBIFS cold read (`/boot/zImage` 8.6 MiB XZ)** | 1.74 MiB/s (`4.93 s`) | **14.6 MiB/s (`0.59 s`)** | **8.4× faster** |
 | **Cold small-file read (`100× .so`, 29.9 MiB)** | 14.80 s | **2.01 s** | **7.4× faster** |
 | **UBIFS write + `fsync` (8 MiB ELF, `zstd` → `lzo`)** | 5.41 MiB/s (`1.48 s`) | **8.89 MiB/s (`0.90 s`, −42% CPU)** | **+64% faster** |
 | **Real-kernel `apple_mtd` attach scan (`ubi-fast`)** | 6.48 s | **0.59 s** | **11.0× faster (−5.9 s)** |
-| **Real-kernel time to `P105 NAND: full root`** | 13.28 s (`#34`) | **7.27 s** | **−6.0 s** |
+| **Kernel time to mounted `ubi0:rootfs`** | 13.28 s (`#34` via slim kexec) | **6.33 s** (direct bare-metal boot, zero kexec) | **−7.0 s (+ no kexec)** |
 | **VXD390 H.264 HW decode (`720p` High L4.1 I+P+B)** | Software only | **152.0 fps** (`v4l2slh264dec`, bit-exact NV12 MD5) | **5.1× realtime 720p30** |
 | **VXD390 H.264 HW decode (`1080p` High L4.1)** | Software only | **63.3 fps** (`15.80 ms/frame`, bit-exact NV12 SHA-256) | **2.1× realtime 1080p30** |
+| **M2Scaler HW CSC + polyphase scale (`NV12 → BGRx`)** | CPU/SGX shader | **135.9 fps** (`720p→720p`), **168.8 fps** (`720p→576p`), **85.2 fps** (`1080p→576p`) | **Zero CPU/SGX CSC** |
+| **Zero-copy DMABUF H.264 + CSC (`720p60` pipeline)** | CPU/SGX | **93.7 fps** (`fakesink`), **`5.002 s` / `5.000 s`** live `waylandsink` | **0 dropped frames** |
 | **DRAM sequential read (16 MiB)** | 407.7 MiB/s | **896.6 MiB/s** | **2.20× faster** |
 | **DRAM `memcpy` (16 MiB)** | 320.2 MiB/s | **544.9 MiB/s** | **1.70× faster** |
 | **SGX543MP2 `1024×1024` texture upload+draw** | 93.2 ms | **69.0 ms** | **−26%** |
