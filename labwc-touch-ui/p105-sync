@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # p105-sync -- sync Omarchy themes, matching wallpapers, and files from a
 # Linux/Omarchy host to an iPad mini 1 (P105AP) over USB-ECM / Wi-Fi SSH.
 #
@@ -49,7 +50,10 @@ detect_theme_bin() {
 }
 
 sh_quote() {
-    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+    # The trailing "x" keeps newlines at the end of $1 (command substitution
+    # would strip them); it is removed again before quoting.
+    _q=$(printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf x)
+    printf "'%s'" "${_q%x}"
 }
 
 rput() {
@@ -68,7 +72,7 @@ list_theme_backgrounds() {
     [ -d "$bg_dir" ] || return 0
     for f in "$bg_dir"/*; do
         [ -f "$f" ] || continue
-        base=$(basename "$f")
+        base=$(basename -- "$f")
         case "$base" in
             .*|omarchy.*) continue ;;
             *.jpg|*.jpeg|*.png|*.webp|*.JPG|*.JPEG|*.PNG|*.WEBP)
@@ -92,7 +96,7 @@ prepare_wallpaper() {
     # files never reach Ghostscript or unsafe ImageMagick delegates.
     im_fmt=""
     if command -v file >/dev/null 2>&1; then
-        mime=$(file -b --mime-type "$src" 2>/dev/null || echo "")
+        mime=$(file -b --mime-type -- "$src" 2>/dev/null || echo "")
         case "$mime" in
             image/jpeg) im_fmt="jpeg" ;;
             image/png)  im_fmt="png" ;;
@@ -139,7 +143,7 @@ prepare_wallpaper() {
             vf=""
             [ "$RESIZE" = 1 ] && vf="-vf scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease"
             # shellcheck disable=SC2086
-            ffmpeg -y -loglevel error -i "$src" $vf -q:v 3 "$out" 2>/dev/null && {
+            ffmpeg -y -loglevel error -i "file:$src" $vf -q:v 3 "file:$out" 2>/dev/null && {
                 printf '%s\tjpg\n' "$out"
                 return 0
             }
@@ -171,7 +175,7 @@ install_theme_wallpapers() {
     wcount=0
     printf '%s\n' "$walls" | while IFS= read -r w; do
         [ -f "$w" ] || continue
-        stem=$(slugify "$(basename "$w" | sed 's/\.[^.]*$//')")
+        stem=$(slugify "$(basename -- "$w" | sed 's/\.[^.]*$//')")
         [ -n "$stem" ] || stem="1-wallpaper"
         prep=$(prepare_wallpaper "$w" "$tmp_dir/$stem")
         upload=$(printf '%s' "$prep" | cut -f1)
@@ -190,8 +194,8 @@ find_theme_toml() {
     arg=${1:-}
     if [ -z "$arg" ]; then
         if [ -f "$OMARCHY_CFG/current/theme/colors.toml" ]; then
-            real=$(readlink -f "$OMARCHY_CFG/current/theme" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/theme")
-            slug=$(slugify "$(basename "$real")")
+            real=$(readlink -f -- "$OMARCHY_CFG/current/theme" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/theme")
+            slug=$(slugify "$(basename -- "$real")")
             [ -n "$slug" ] && [ "$slug" != "theme" ] || slug="omarchy-current"
             printf '%s\t%s\t%s\n' "$slug" "$OMARCHY_CFG/current/theme/colors.toml" "$real"
             return 0
@@ -200,19 +204,19 @@ find_theme_toml() {
     fi
 
     if [ -f "$arg" ]; then
-        tdir=$(dirname "$arg")
-        dir=$(basename "$tdir")
-        if [ "$(basename "$arg")" = "colors.toml" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; then
+        tdir=$(dirname -- "$arg")
+        dir=$(basename -- "$tdir")
+        if [ "$(basename -- "$arg")" = "colors.toml" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; then
             slug=$(slugify "$dir")
         else
-            slug=$(slugify "$(basename "$arg" .toml)")
+            slug=$(slugify "$(basename -- "$arg" .toml)")
         fi
         printf '%s\t%s\t%s\n' "${slug:-custom}" "$arg" "$tdir"
         return 0
     fi
 
     if [ -d "$arg" ] && [ -f "$arg/colors.toml" ]; then
-        printf '%s\t%s\t%s\n' "$(slugify "$(basename "$arg")")" "$arg/colors.toml" "$arg"
+        printf '%s\t%s\t%s\n' "$(slugify "$(basename -- "$arg")")" "$arg/colors.toml" "$arg"
         return 0
     fi
 
@@ -244,7 +248,7 @@ sync_all_themes() {
         [ -d "$base" ] || continue
         for d in "$base"/*; do
             [ -f "$d/colors.toml" ] || continue
-            slug=$(slugify "$(basename "$d")")
+            slug=$(slugify "$(basename -- "$d")")
             [ -n "$slug" ] || continue
             if rsh "$THEME_BIN install '$slug' -" < "$d/colors.toml" >/dev/null; then
                 install_theme_wallpapers "$slug" "$d"
@@ -269,7 +273,7 @@ sync_wallpaper() {
 
     if [ -z "$src" ]; then
         if [ -f "$OMARCHY_CFG/current/background" ] || [ -L "$OMARCHY_CFG/current/background" ]; then
-            src=$(readlink -f "$OMARCHY_CFG/current/background" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/background")
+            src=$(readlink -f -- "$OMARCHY_CFG/current/background" 2>/dev/null || printf '%s' "$OMARCHY_CFG/current/background")
         else
             die "no active Omarchy wallpaper at $OMARCHY_CFG/current/background (pass FILE)"
         fi
@@ -297,7 +301,11 @@ push_files() {
     rsh "mkdir -p /root/Downloads"
     for f in "$@"; do
         [ -f "$f" ] || die "file not found: $f"
-        base=$(basename "$f")
+        # "--" keeps names like "-rf" or "--" from being read as options; the
+        # trailing "x" keeps a newline that is part of the name (command
+        # substitution would strip it), then drop basename's own newline + x.
+        base=$(basename -- "$f"; printf x)
+        base=${base%?x}
         rput "$f" "/root/Downloads/$base"
     done
     printf 'Copied %d file(s) to %s:/root/Downloads/\n' "$#" "$HOST"

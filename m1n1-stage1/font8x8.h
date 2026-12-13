@@ -1,3 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0-only AND LicenseRef-PublicDomain */
+/*
+ * Provenance: the glyph table (ASCII 32-127) is byte-identical to
+ * font8x8_basic from font8x8.h by Daniel Hepper
+ * (https://github.com/dhepper/font8x8, "License: Public Domain"), which is
+ * based on Marcel Sondaar's / IBM's public-domain VGA fonts (checked glyph by
+ * glyph against that file). The rest of this file is a verbatim copy of
+ * Project Cascadia devices/a5/pongo/font8x8.h (GPL-2.0); its sibling
+ * font8x8.inc says it was generated from font8x8_basic.
+ */
 /* ASCII 32-127 — same glyphs as font8x8.inc / gpio-poll */
 #ifndef FONT8X8_H
 #define FONT8X8_H

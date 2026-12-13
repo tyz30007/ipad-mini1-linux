@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * p105-osk-auto -- automatic on-screen keyboard controller for Wayland.
  *

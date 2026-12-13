@@ -1,9 +1,10 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * p105-taskmgr -- lightweight freeze/resume & memory-pressure watchdog
  * for iPad mini 1 (P105AP, 477 MiB RAM, labwc + waybar + LZ4 zram0).
  *
  * Inspired by avillagran/omarchy-task-manager, stripped to pure POSIX/Linux C
- * with zero external library dependencies (~250 KiB RSS, ~0% idle CPU).
+ * with no external library dependencies.
  *
  * Features:
  *   - Tracks the focused Wayland window via raw zwlr_foreign_toplevel_manager_v1
@@ -13,10 +14,19 @@
  *     pidfd_send_signal (checked against /proc/<pid>/stat starttime to prevent
  *     PID-reuse races). Frozen apps drop to 0% CPU and let the kernel's
  *     vm.swappiness=80 compress their idle pages into LZ4 zram0.
- *   - Auto-freezes the largest unfocused user app under sustained memory
- *     pressure, auto-resumes one by one after 10 s of healthy RAM, and
+ *   - Automatic actions (watchdog, pause-bg, freeze on minimize/blank) only
+ *     touch apps of the labwc session: labwc descendants, or processes whose
+ *     environment carries WAYLAND_DISPLAY, that started after labwc and are
+ *     not under getty/login/dropbear/sshd, a rescue shell or a p105-* /
+ *     omarchy-* helper (labwc and p105-menu start apps via setsid, so they
+ *     are reparented to PID 1).
+ *   - Auto-freezes the largest unfocused session app under sustained memory
+ *     pressure, auto-resumes one family at a time after 10 s of healthy RAM
+ *     (only the processes it froze for pressure, never manual pauses), and
  *     last-resort kills only if both RAM and swap are nearly exhausted.
  *   - Event-driven Waybar JSON output via SIGRTMIN+9 (zero idle polling).
+ *   - One daemon at a time: the daemon holds a non-blocking flock on its pid
+ *     file and a second one exits before touching anything.
  *
  * Usage:
  *   p105-taskmgr daemon              run background watchdog + focus tracker
@@ -57,7 +67,19 @@
 #define SYS_pidfd_open 434
 #endif
 
+/*
+ * PROC_ROOT, RUN_DIR and BL_POWER_PATH can be overridden at compile time so
+ * the host tests can drive the real policy code on a fake /proc tree. A build
+ * with -DP105_TASKMGR_TEST also routes every signal to taskmgr_test_signal()
+ * (supplied by the test driver), so a fake tree can never make the code signal
+ * a real process. Production builds use the defaults below.
+ */
+#ifndef PROC_ROOT
+#define PROC_ROOT         "/proc"
+#endif
+#ifndef RUN_DIR
 #define RUN_DIR           "/run/p105-taskmgr"
+#endif
 #define STATE_FILE        RUN_DIR "/state.json"
 #define PAUSED_FILE       RUN_DIR "/paused"
 #define PAUSED_LOCK_FILE  RUN_DIR "/paused.lock"
@@ -65,7 +87,13 @@
 #define WATCHDOG_OFF_FILE RUN_DIR "/watchdog-off"
 #define FREEZE_IDLE_FILE  RUN_DIR "/freeze-idle"
 #define PID_FILE          RUN_DIR "/daemon.pid"
+#ifndef BL_POWER_PATH
 #define BL_POWER_PATH     "/sys/class/backlight/apple-pmu-wled/bl_power"
+#endif
+
+#ifdef P105_TASKMGR_TEST
+int taskmgr_test_signal(pid_t pid, int sig);
+#endif
 
 #define WAYBAR_SIGNAL     (SIGRTMIN + 9)
 #define TICK_MS           2000
@@ -109,6 +137,7 @@ struct proc_info {
 	int is_focused;
 	int is_paused;
 	int is_auto_paused;
+	int is_session_app;
 };
 
 enum freeze_reason {
@@ -207,7 +236,7 @@ static int write_atomic(const char *path, const char *data, size_t len)
 
 static int read_mem_info(struct mem_info *m)
 {
-	FILE *f = fopen("/proc/meminfo", "r");
+	FILE *f = fopen(PROC_ROOT "/meminfo", "r");
 	char line[128];
 
 	memset(m, 0, sizeof(*m));
@@ -232,14 +261,14 @@ static int read_proc_stat(pid_t pid, pid_t *ppid, char *state,
 			  unsigned long long *starttime, long *rss_kb,
 			  char *comm, size_t comm_sz)
 {
-	char path[64], buf[1024];
+	char path[256], buf[1024];
 	int fd;
 	ssize_t n;
 	char *lp, *rp, *p;
 	int field = 3;
 	long rss_pages = 0;
 
-	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+	snprintf(path, sizeof(path), PROC_ROOT "/%d/stat", (int)pid);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
@@ -306,14 +335,14 @@ static int read_proc_stat(pid_t pid, pid_t *ppid, char *state,
 
 static void read_proc_cmdline(pid_t pid, char *out, size_t sz)
 {
-	char path[64];
+	char path[256];
 	int fd;
 	ssize_t n;
 
 	if (sz == 0)
 		return;
 	out[0] = '\0';
-	snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+	snprintf(path, sizeof(path), PROC_ROOT "/%d/cmdline", (int)pid);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;
@@ -330,11 +359,55 @@ static void read_proc_cmdline(pid_t pid, char *out, size_t sz)
 	out[n] = '\0';
 }
 
+/*
+ * 1 if /proc/<pid>/environ has a non-empty WAYLAND_DISPLAY= entry. Any read
+ * failure (gone, not ours, no permission) counts as "no": a process we cannot
+ * inspect is never treated as a session app.
+ */
+static int proc_has_wayland_env(pid_t pid)
+{
+	static const char key[] = "WAYLAND_DISPLAY=";
+	const size_t klen = sizeof(key) - 1;
+	char path[256], buf[1024];
+	size_t mpos = 0, total = 0;
+	int fd, matching = 1, found = 0;
+
+	snprintf(path, sizeof(path), PROC_ROOT "/%d/environ", (int)pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	while (!found && total < 256 * 1024) {
+		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		total += (size_t)n;
+		for (ssize_t i = 0; i < n; i++) {
+			char c = buf[i];
+			if (c == '\0') {
+				/* next byte starts a new NAME=value entry */
+				matching = 1;
+				mpos = 0;
+			} else if (matching && mpos < klen) {
+				if (c == key[mpos])
+					mpos++;
+				else
+					matching = 0;
+			} else if (matching && mpos == klen) {
+				found = 1; /* first byte of a non-empty value */
+				break;
+			}
+		}
+	}
+	close(fd);
+	return found;
+}
+
 /* Signal PID safely via pidfd after verifying starttime (no PID-reuse race). */
 static int safe_signal_pid(pid_t pid, unsigned long long expect_start, int sig)
 {
 	unsigned long long cur_start = 0;
-	int pfd, rc;
 
 	if (pid <= 1 || pid == getpid())
 		return -1;
@@ -343,7 +416,10 @@ static int safe_signal_pid(pid_t pid, unsigned long long expect_start, int sig)
 	if (expect_start != 0 && cur_start != expect_start)
 		return -1;
 
-	pfd = (int)syscall(SYS_pidfd_open, pid, 0);
+#ifdef P105_TASKMGR_TEST
+	return (taskmgr_test_signal(pid, sig) == 0) ? 0 : -1;
+#else
+	int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
 	if (pfd >= 0) {
 		/* Re-check starttime after opening pidfd to close the TOCTOU window */
 		if (expect_start != 0) {
@@ -354,7 +430,7 @@ static int safe_signal_pid(pid_t pid, unsigned long long expect_start, int sig)
 				return -1;
 			}
 		}
-		rc = (int)syscall(SYS_pidfd_send_signal, pfd, sig, NULL, 0);
+		int rc = (int)syscall(SYS_pidfd_send_signal, pfd, sig, NULL, 0);
 		close(pfd);
 		return (rc == 0) ? 0 : -1;
 	}
@@ -363,6 +439,7 @@ static int safe_signal_pid(pid_t pid, unsigned long long expect_start, int sig)
 	if (errno == ENOSYS)
 		return (kill(pid, sig) == 0) ? 0 : -1;
 	return -1;
+#endif
 }
 
 static const char *const PROTECTED_COMMS[] = {
@@ -481,15 +558,18 @@ static int load_paused(struct paused_entry *arr, int maxn)
 		char comm[32] = "";
 		if (sscanf(line, "%d %llu %d %31s", &pid, &st, &af, comm) >= 3) {
 			/*
-			 * Prune only dead or recycled PIDs (keep entries while
-			 * starttime still matches even if transiently in 'D'
-			 * state on its way to 'T', preventing orphaned frozen apps).
+			 * Keep an entry only while that process (same starttime)
+			 * is still stopped: 'T'/'t', or 'D' (uninterruptible I/O
+			 * with the SIGSTOP still pending; it turns 'T' when the
+			 * I/O ends). A process that runs again (someone sent
+			 * SIGCONT) or died is no longer paused, so its entry goes.
 			 */
 			unsigned long long cur_st = 0;
 			char cur_state = 0;
 			if (read_proc_stat((pid_t)pid, NULL, &cur_state, &cur_st,
 					   NULL, NULL, 0) == 0 &&
-			    cur_st == st && cur_state != 'Z' && cur_state != 'X') {
+			    cur_st == st &&
+			    (cur_state == 'T' || cur_state == 't' || cur_state == 'D')) {
 				arr[n].pid = (pid_t)pid;
 				arr[n].starttime = st;
 				arr[n].auto_frozen = (af >= FREEZE_MANUAL && af <= FREEZE_BLANKED)
@@ -569,13 +649,69 @@ static int is_descendant_of_comm(const struct proc_info *procs, int n,
 	return 0;
 }
 
+/*
+ * 1 if idx or one of its ancestors (below PID 1) is a console/remote login,
+ * a rescue shell or one of this project's helpers: getty, login, dropbear,
+ * sshd, the ACM rescue busybox (/run/rescue/...), the glass-console shell, or
+ * any p105-* / omarchy-* process. Their children are never session apps.
+ */
+static int in_excluded_tree(const struct proc_info *procs, int n, int idx)
+{
+	static const char *const tree_comms[] = {
+		"getty", "login", "dropbear", "sshd", "busybox", NULL
+	};
+	int cur = idx;
+
+	for (int depth = 0; depth < 32 && cur >= 0; depth++) {
+		const struct proc_info *p = &procs[cur];
+		for (int k = 0; tree_comms[k]; k++) {
+			if (strcmp(p->comm, tree_comms[k]) == 0)
+				return 1;
+		}
+		if (strncmp(p->comm, "p105-", 5) == 0 ||
+		    strncmp(p->comm, "omarchy-", 8) == 0)
+			return 1;
+		if (strstr(p->cmdline, "/run/rescue/") ||
+		    strstr(p->cmdline, "p105-glass-shell"))
+			return 1;
+		if (p->ppid <= 1)
+			break;
+		cur = find_proc_idx(procs, n, p->ppid);
+	}
+	return 0;
+}
+
+/*
+ * Session app = may be frozen/killed automatically. labwc starts apps through
+ * a double fork + setsid() (autostart and the Execute action), and p105-menu
+ * uses `setsid app &`, so real apps are reparented to PID 1 and are NOT labwc
+ * descendants. Accept either a labwc descendant, or a process that has
+ * WAYLAND_DISPLAY in its environment, started no earlier than labwc, and is
+ * not under a login/rescue/helper tree. Unreadable environ = not a session app.
+ */
+static int compute_session_app(const struct proc_info *procs, int n, int idx,
+			       int have_labwc, unsigned long long labwc_start)
+{
+	const struct proc_info *p = &procs[idx];
+
+	if (is_descendant_of_comm(procs, n, idx, "labwc"))
+		return 1;
+	if (!have_labwc || p->starttime < labwc_start)
+		return 0;
+	if (in_excluded_tree(procs, n, idx))
+		return 0;
+	return proc_has_wayland_env(p->pid);
+}
+
 static int scan_procs(struct proc_info *procs, int maxn, const char *focused_app,
 		      const struct paused_entry *paused, int npaused)
 {
-	DIR *d = opendir("/proc");
+	DIR *d = opendir(PROC_ROOT);
 	struct dirent *e;
 	int n = 0;
 	pid_t my_pid = getpid();
+	int have_labwc = 0;
+	unsigned long long labwc_start = 0;
 
 	if (!d)
 		return 0;
@@ -599,6 +735,11 @@ static int scan_procs(struct proc_info *procs, int maxn, const char *focused_app
 		if (p->ppid == 2 || p->rss_kb == 0 || p->state == 'Z')
 			continue;
 		read_proc_cmdline(pid, p->cmdline, sizeof(p->cmdline));
+		if (strcmp(p->comm, "labwc") == 0 &&
+		    (!have_labwc || p->starttime < labwc_start)) {
+			have_labwc = 1;
+			labwc_start = p->starttime;
+		}
 		n++;
 	}
 	closedir(d);
@@ -628,6 +769,8 @@ static int scan_procs(struct proc_info *procs, int maxn, const char *focused_app
 			prot = 1;
 
 		p->is_protected = prot;
+		p->is_session_app = prot ? 0 :
+			compute_session_app(procs, n, i, have_labwc, labwc_start);
 		p->is_focused = proc_matches_app_id(p, focused_app);
 		p->is_paused = (p->state == 'T') ? 1 : 0;
 		for (int j = 0; j < npaused; j++) {
@@ -647,13 +790,13 @@ static int scan_procs(struct proc_info *procs, int maxn, const char *focused_app
 
 static int proc_catches_signal(pid_t pid, int sig)
 {
-	char path[64], line[128];
+	char path[256], line[128];
 	FILE *f;
 	unsigned long long mask = 0;
 
 	if (sig <= 0 || sig > 64)
 		return 0;
-	snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+	snprintf(path, sizeof(path), PROC_ROOT "/%d/status", (int)pid);
 	f = fopen(path, "r");
 	if (!f)
 		return 0;
@@ -677,7 +820,7 @@ static int waybar_rt_signal(void)
 
 static void signal_waybar_if_awake(void)
 {
-	DIR *d = opendir("/proc");
+	DIR *d = opendir(PROC_ROOT);
 	struct dirent *e;
 	int sig = waybar_rt_signal();
 
@@ -692,7 +835,11 @@ static void signal_waybar_if_awake(void)
 		if (read_proc_stat(pid, NULL, &state, NULL, NULL, comm, sizeof(comm)) == 0 &&
 		    strcmp(comm, "waybar") == 0 && state != 'T' &&
 		    proc_catches_signal(pid, sig)) {
+#ifdef P105_TASKMGR_TEST
+			taskmgr_test_signal(pid, sig);
+#else
 			kill(pid, sig);
+#endif
 		}
 	}
 	closedir(d);
@@ -794,12 +941,14 @@ static int family_has_focused(const struct proc_info *procs,
 static int is_gui_session_app(const struct proc_info *procs, int n, int idx)
 {
 	/*
-	 * Allow-list for automatic freeze/kill: only processes launched under
-	 * the labwc Wayland compositor session. Console gettys, USB-ACM rescue
-	 * shells, SSH jobs, and background system services outside labwc are
-	 * never automatically stopped or killed.
+	 * Allow-list for automatic freeze/kill (see compute_session_app()):
+	 * labwc descendants and setsid-orphaned apps of the labwc session.
+	 * Console gettys, USB-ACM rescue shells, SSH jobs, this project's
+	 * helpers and system services are never automatically stopped or
+	 * killed.
 	 */
-	return is_descendant_of_comm(procs, n, idx, "labwc");
+	(void)n;
+	return idx >= 0 && procs[idx].is_session_app;
 }
 
 static int freeze_family(pid_t root_pid, int auto_frozen)
@@ -824,11 +973,15 @@ static int freeze_family(pid_t root_pid, int auto_frozen)
 	for (int i = nfam - 1; i >= 0; i--) {
 		const struct proc_info *p = &procs[fam[i]];
 		if (safe_signal_pid(p->pid, p->starttime, SIGSTOP) == 0) {
-			/* Wait briefly for kernel to transition task to 'T' state */
-			for (int w = 0; w < 25; w++) {
+			/*
+			 * Wait (up to 100 ms) for the task to reach 'T': load_paused()
+			 * keeps only entries whose process is stopped (or in 'D' with
+			 * the stop pending), so give a busy CPU time to deliver it.
+			 */
+			for (int w = 0; w < 100; w++) {
 				char st = 0;
 				if (read_proc_stat(p->pid, NULL, &st, NULL, NULL, NULL, 0) < 0 ||
-				    st == 'T' || st == 't')
+				    st == 'T' || st == 't' || st == 'D')
 					break;
 				usleep(1000);
 			}
@@ -896,6 +1049,57 @@ static int thaw_family(pid_t root_pid)
 		}
 	}
 	save_paused(paused, npaused);
+	paused_lock_release(lfd);
+	return thawed;
+}
+
+/*
+ * Thaw only the members of root_pid's family that are recorded with `reason`
+ * (used by the pressure auto-resume): processes in the same family that the
+ * user paused by hand, or that were frozen on minimize/blank, stay stopped.
+ */
+static int thaw_family_reason(pid_t root_pid, int reason)
+{
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
+	int fam[64];
+	char focused[128];
+	int npaused, nprocs, nfam, thawed = 0, changed = 0;
+	int lfd = paused_lock_acquire();
+
+	read_focused_file(focused, sizeof(focused));
+	npaused = load_paused(paused, MAX_PAUSED);
+	nprocs = scan_procs(procs, MAX_PROCS, focused, paused, npaused);
+	nfam = collect_family(procs, nprocs, root_pid, fam, 64);
+
+	for (int j = 0; j < npaused; ) {
+		int member = 0;
+
+		if (paused[j].auto_frozen != reason) {
+			j++;
+			continue;
+		}
+		for (int i = 0; i < nfam; i++) {
+			if (procs[fam[i]].pid == paused[j].pid &&
+			    procs[fam[i]].starttime == paused[j].starttime) {
+				member = 1;
+				break;
+			}
+		}
+		/* Family not found (e.g. root vanished): match the exact PID */
+		if (!member && nfam == 0 && paused[j].pid == root_pid)
+			member = 1;
+		if (!member) {
+			j++;
+			continue;
+		}
+		if (safe_signal_pid(paused[j].pid, paused[j].starttime, SIGCONT) == 0)
+			thawed++;
+		paused[j] = paused[--npaused];
+		changed = 1;
+	}
+	if (changed)
+		save_paused(paused, npaused);
 	paused_lock_release(lfd);
 	return thawed;
 }
@@ -1461,20 +1665,102 @@ static int freeze_all_for_blank(const char *focused_app)
 	return count;
 }
 
+/*
+ * Healthy-RAM auto-resume step: pick the first pressure-frozen entry, walk up
+ * to the top of its unprotected family and thaw the members of that family
+ * that were frozen for pressure (TU-L5). Returns 1 if a pressure entry was
+ * handled, 0 if there was none.
+ */
+static int resume_one_pressure_family(const char *focused_app, long avail_kb)
+{
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
+	int npaused = load_paused(paused, MAX_PAUSED);
+	int nprocs = scan_procs(procs, MAX_PROCS, focused_app ? focused_app : "",
+				paused, npaused);
+
+	for (int i = 0; i < npaused; i++) {
+		if (paused[i].auto_frozen != FREEZE_PRESSURE)
+			continue;
+		pid_t root_pid = paused[i].pid;
+		int cur = find_proc_idx(procs, nprocs, root_pid);
+		for (int d = 0; d < 16 && cur >= 0; d++) {
+			int pi = find_proc_idx(procs, nprocs, procs[cur].ppid);
+			if (pi < 0 || procs[pi].is_protected)
+				break;
+			cur = pi;
+			root_pid = procs[cur].pid;
+		}
+		fprintf(stderr,
+			"p105-taskmgr: healthy (avail=%ldM) auto-resuming family %s (pid %d)\n",
+			avail_kb / 1024,
+			cur >= 0 ? procs[cur].comm : paused[i].comm,
+			(int)root_pid);
+		thaw_family_reason(root_pid, FREEZE_PRESSURE);
+		return 1;
+	}
+	return 0;
+}
+
 static void set_defensive_oom_adj(void)
 {
-	int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	int fd = open(PROC_ROOT "/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		(void)!write(fd, "-500\n", 5);
 		close(fd);
 	}
 }
 
+/*
+ * Single instance: take a non-blocking exclusive flock on PID_FILE and keep
+ * the fd open for the daemon's lifetime (the kernel drops the lock when the
+ * process dies, even on SIGKILL). The file is rewritten in place, never
+ * renamed or unlinked, so every daemon locks the same inode.
+ * Returns the locked fd, or -1 (message printed) if another daemon holds it.
+ */
+static int daemon_lock_acquire(void)
+{
+	char buf[32], pid_s[32];
+	int fd, len;
+
+	ensure_run_dir();
+	fd = open(PID_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		fprintf(stderr, "p105-taskmgr: cannot open %s: %s\n", PID_FILE,
+			strerror(errno));
+		return -1;
+	}
+	while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+		ssize_t n;
+
+		if (errno == EINTR)
+			continue;
+		if (errno != EWOULDBLOCK) {
+			fprintf(stderr, "p105-taskmgr: cannot lock %s: %s\n", PID_FILE,
+				strerror(errno));
+			close(fd);
+			return -1;
+		}
+		n = pread(fd, buf, sizeof(buf) - 1, 0);
+		buf[n > 0 ? n : 0] = '\0';
+		buf[strcspn(buf, "\r\n")] = '\0';
+		fprintf(stderr,
+			"p105-taskmgr: another daemon is already running (pid %s); exiting\n",
+			buf[0] ? buf : "?");
+		close(fd);
+		return -1;
+	}
+	len = snprintf(pid_s, sizeof(pid_s), "%d\n", (int)getpid());
+	if (ftruncate(fd, 0) < 0 || pwrite(fd, pid_s, (size_t)len, 0) != len)
+		fprintf(stderr, "p105-taskmgr: warning: cannot write %s\n", PID_FILE);
+	return fd;
+}
+
 static int cmd_daemon(void)
 {
 	static uint8_t wl_buf[16384];
 	size_t wl_buflen = 0;
-	int wl_fd = -1, ftm_bound = 0;
+	int wl_fd = -1, ftm_bound = 0, lock_fd;
 	static struct toplevel tls[MAX_TOPLEVELS];
 	char focused_app[128] = "";
 	char last_json[384] = "";
@@ -1482,10 +1768,13 @@ static int cmd_daemon(void)
 	int crit_streak = 0, emerg_streak = 0, ok_streak = 0;
 	int was_blanked = 0, blank_ticks = 0;
 	int64_t next_tick = 0, next_wl_retry = 0;
-	char pid_s[32];
 	struct sigaction sa;
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
+	/* Lock first: a second daemon must exit before it thaws or changes anything */
+	lock_fd = daemon_lock_acquire();
+	if (lock_fd < 0)
+		return 1;
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = on_signal;
 	sigaction(SIGTERM, &sa, NULL);
@@ -1494,7 +1783,6 @@ static int cmd_daemon(void)
 	signal(SIGPIPE, SIG_IGN);
 	set_defensive_oom_adj();
 
-	ensure_run_dir();
 	/* Recover any auto-frozen apps left stopped by a prior crash/restart */
 	{
 		int recovered = thaw_all_paused(1);
@@ -1502,8 +1790,6 @@ static int cmd_daemon(void)
 			fprintf(stderr, "p105-taskmgr: thawed %d stale auto-frozen process(es) on startup\n",
 				recovered);
 	}
-	snprintf(pid_s, sizeof(pid_s), "%d\n", (int)getpid());
-	write_atomic(PID_FILE, pid_s, strlen(pid_s));
 	memset(tls, 0, sizeof(tls));
 
 	fprintf(stderr, "p105-taskmgr: daemon started (pid %d)\n", (int)getpid());
@@ -1665,36 +1951,14 @@ static int cmd_daemon(void)
 					idx >= 0 ? procs[idx].comm : "?",
 					(int)vic,
 					idx >= 0 ? procs[idx].rss_kb / 1024 : 0);
-				freeze_family(vic, 1);
+				freeze_family(vic, FREEZE_PRESSURE);
 				crit_streak = 0;
 				npaused = load_paused(paused, MAX_PAUSED);
 			}
 		} else if (watchdog_enabled && ok_streak >= RESUME_TICKS_OK && npaused > 0) {
-			/* Resume one whole pressure-frozen app family at a time */
-			static struct proc_info procs[MAX_PROCS];
-			int nprocs = scan_procs(procs, MAX_PROCS, focused_app,
-						paused, npaused);
-			for (int i = 0; i < npaused; i++) {
-				if (paused[i].auto_frozen == FREEZE_PRESSURE) {
-					pid_t root_pid = paused[i].pid;
-					int cur = find_proc_idx(procs, nprocs, root_pid);
-					for (int d = 0; d < 16 && cur >= 0; d++) {
-						int pi = find_proc_idx(procs, nprocs, procs[cur].ppid);
-						if (pi < 0 || procs[pi].is_protected)
-							break;
-						cur = pi;
-						root_pid = procs[cur].pid;
-					}
-					fprintf(stderr,
-						"p105-taskmgr: healthy (avail=%ldM) auto-resuming family %s (pid %d)\n",
-						m.avail_kb / 1024,
-						cur >= 0 ? procs[cur].comm : paused[i].comm,
-						(int)root_pid);
-					thaw_family(root_pid);
-					ok_streak = 0;
-					npaused = load_paused(paused, MAX_PAUSED);
-					break;
-				}
+			if (resume_one_pressure_family(focused_app, m.avail_kb) > 0) {
+				ok_streak = 0;
+				npaused = load_paused(paused, MAX_PAUSED);
 			}
 		}
 
@@ -1713,7 +1977,10 @@ static int cmd_daemon(void)
 	thaw_all_paused(1);
 	if (wl_fd >= 0)
 		close(wl_fd);
-	unlink(PID_FILE);
+	/* Keep the pid file (same inode for the next daemon's flock); empty it */
+	if (ftruncate(lock_fd, 0) < 0)
+		fprintf(stderr, "p105-taskmgr: warning: cannot clear %s\n", PID_FILE);
+	close(lock_fd);
 	return 0;
 }
 
@@ -1866,6 +2133,11 @@ int main(int argc, char **argv)
 	if (argc < 2) {
 		usage();
 		return 1;
+	}
+	if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 ||
+	    strcmp(argv[1], "help") == 0) {
+		usage();
+		return 0;
 	}
 
 	if (strcmp(argv[1], "daemon") == 0)

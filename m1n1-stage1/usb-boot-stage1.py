@@ -4,11 +4,40 @@ Standalone libusb-1.0 ctypes uploader to test-boot the 8.5 KiB bare-metal
 p105-stage1.bin on an iPad mini 1 (P105AP) in pwned DFU / iBSS / iBEC Recovery.
 Zero external Python packages required (uses host /usr/lib/libusb-1.0.so.0).
 """
-import ctypes, os, struct, sys, time, zlib
+import argparse, ctypes, os, struct, sys, time, zlib
 
-IBSS   = "/home/malc/ipad-mini1/Project-Cascadia/build/firmware/iBSS.patched"
-IBEC   = "/home/malc/ipad-mini1/Project-Cascadia/build/firmware/iBEC.patched.autogo.dfu"
-STAGE1 = "/home/malc/ipad-mini1/stage4/m1n1-stage1/p105-stage1.bin"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Defaults (each overridable by environment or command line, "~" expanded):
+#   firmware dir: $P105_FIRMWARE_DIR, else the Project Cascadia checkout next to
+#                 this repository (../../Project-Cascadia/build/firmware)
+#   stage1:       $P105_STAGE1, else p105-stage1.bin built here by `make`
+DEFAULT_FW_DIR = os.environ.get(
+    "P105_FIRMWARE_DIR",
+    os.path.join(HERE, os.pardir, os.pardir, "Project-Cascadia", "build", "firmware"))
+DEFAULT_STAGE1 = os.environ.get("P105_STAGE1", os.path.join(HERE, "p105-stage1.bin"))
+IBSS = IBEC = STAGE1 = None  # set by parse_args()
+
+
+def parse_args(argv=None):
+    global IBSS, IBEC, STAGE1
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument("--firmware-dir", default=DEFAULT_FW_DIR,
+                    help="directory holding iBSS.patched and iBEC.patched.autogo.dfu "
+                         "(default: %(default)s)")
+    ap.add_argument("--ibss", help="patched iBSS (default: FIRMWARE_DIR/iBSS.patched)")
+    ap.add_argument("--ibec", help="patched iBEC (default: FIRMWARE_DIR/iBEC.patched.autogo.dfu)")
+    ap.add_argument("--stage1", default=DEFAULT_STAGE1,
+                    help="p105-stage1.bin to upload (default: %(default)s)")
+    args = ap.parse_args(argv)
+    fw = os.path.expanduser(args.firmware_dir)
+    IBSS = os.path.expanduser(args.ibss or os.path.join(fw, "iBSS.patched"))
+    IBEC = os.path.expanduser(args.ibec or os.path.join(fw, "iBEC.patched.autogo.dfu"))
+    STAGE1 = os.path.expanduser(args.stage1)
+    missing = [f for f in (IBSS, IBEC, STAGE1) if not os.path.isfile(f)]
+    if missing:
+        ap.error("missing input file(s): " + ", ".join(missing))
+    return args
+
 
 APPLE_VID = 0x05AC
 PID_DFU = 0x1227
@@ -132,6 +161,7 @@ def send_recovery_stage1(h, pid, data):
     print(f"[stage3] Uploaded {len(data)} bytes in {dt:.1f} ms! iBEC autogo -> p105-stage1 -> Linux #43!")
 
 def main():
+    parse_args()
     ctx = ctypes.c_void_p()
     if lib.libusb_init(ctypes.byref(ctx)) != 0:
         sys.exit("libusb_init failed")

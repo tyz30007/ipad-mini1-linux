@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # p105-theme -- live theme switcher for labwc + waybar + fuzzel + foot + wvkbd.
 #
 #   p105-theme [NAME|PATH]             apply theme + its matching wallpaper
@@ -11,15 +12,28 @@
 #   p105-theme menu                    pick a theme from fuzzel
 #   p105-theme current                 print active theme name
 #   p105-theme list                    list built-in + installed colors.toml themes
+#
+# P105_THEME_ROOT (optional, default empty) prefixes every path this script
+# writes or reads (used by the host tests); live reloads are skipped when set.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-STATE_DIR=/etc/cascadia/theme
+ROOT=${P105_THEME_ROOT:-}
+STATE_DIR=$ROOT/etc/cascadia/theme
 THEMES_DIR="$STATE_DIR/themes"
-THEME_DIR=/usr/share/themes/P105/openbox-3
+THEME_DIR=$ROOT/usr/share/themes/P105/openbox-3
+FOOT_DIR=$ROOT/root/.config/foot
+WAYBAR_DIR=$ROOT/etc/xdg/waybar-cascadia
+FUZZEL_DIR=$ROOT/etc/xdg/fuzzel
+STARS=$ROOT/usr/share/backgrounds/cascadia/stars.png
 BUILTIN_THEMES="tokyo-night catppuccin gruvbox nord rose-pine kanagawa everforest matte-black"
 
-mkdir -p "$STATE_DIR" "$THEMES_DIR" "$THEME_DIR" /root/.config/foot /etc/xdg/waybar-cascadia /etc/xdg/fuzzel
+mkdir -p "$STATE_DIR" "$THEMES_DIR" "$THEME_DIR" "$FOOT_DIR" "$WAYBAR_DIR" "$FUZZEL_DIR"
+
+# True only on the live system with labwc running (never under P105_THEME_ROOT).
+labwc_live() {
+    [ -z "$ROOT" ] && pidof labwc >/dev/null 2>&1
+}
 
 list_themes() {
     {
@@ -243,14 +257,14 @@ apply_wallpaper() {
             printf '%s\n' "$img" > "$THEMES_DIR/$cur_theme/.wallpaper"
             ;;
     esac
-    if pidof labwc >/dev/null 2>&1; then
+    if labwc_live; then
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
         export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
         pkill -x swaybg 2>/dev/null || true
         if [ "$img" = "solid" ]; then
             bg_hex=${BG:-}
             if [ -z "$bg_hex" ]; then
-                bg_hex=$(awk '/^background=/ {print $0; exit}' /root/.config/foot/foot.ini 2>/dev/null | cut -d= -f2)
+                bg_hex=$(awk '/^background=/ {print $0; exit}' "$FOOT_DIR/foot.ini" 2>/dev/null | cut -d= -f2)
             fi
             setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
                 swaybg -c "#${bg_hex:-1a1b26}" >/dev/null 2>&1 </dev/null &
@@ -343,8 +357,8 @@ wallpaper_menu() {
                 fi
             done
         fi
-        if [ -f /usr/share/backgrounds/cascadia/stars.png ]; then
-            if [ "$cur_wall" = "/usr/share/backgrounds/cascadia/stars.png" ]; then
+        if [ -f "$STARS" ]; then
+            if [ "$cur_wall" = "$STARS" ]; then
                 printf 'Cascadia Stars  (active)\n'
             else
                 printf 'Cascadia Stars\n'
@@ -361,7 +375,7 @@ wallpaper_menu() {
     case "$clean" in
         "") exit 0 ;;
         "Next Theme Wallpaper") next_wallpaper ;;
-        "Cascadia Stars") apply_wallpaper /usr/share/backgrounds/cascadia/stars.png ;;
+        "Cascadia Stars") apply_wallpaper "$STARS" ;;
         "Solid Theme Color") apply_wallpaper solid ;;
         *)
             if [ -f "$THEMES_DIR/$cur/backgrounds/$clean" ]; then
@@ -442,7 +456,7 @@ osd.border.width: 2
 EOF
 
     # 2. Waybar translucent glass CSS (touch-friendly 58px bar)
-    cat > /etc/xdg/waybar-cascadia/style.css <<EOF
+    cat > "$WAYBAR_DIR/style.css" <<EOF
 * {
     font-family: "DejaVu Sans", "Font Awesome 6 Free";
     font-size: 17px;
@@ -488,7 +502,7 @@ button { padding: 0 14px; color: #$FG; background: transparent; }
 EOF
 
     # 3. Fuzzel touch launcher & menu styling (anchored cleanly below 58px top bar)
-    cat > /etc/xdg/fuzzel/fuzzel.ini <<EOF
+    cat > "$FUZZEL_DIR/fuzzel.ini" <<EOF
 [main]
 dpi-aware=no
 filter-desktop=yes
@@ -526,7 +540,7 @@ selection-radius=8
 EOF
 
     # 4. Foot terminal theme config (pad 14x14, 10k scrollback, theme palette)
-    cat > /root/.config/foot/foot.ini <<EOF
+    cat > "$FOOT_DIR/foot.ini" <<EOF
 [main]
 term=xterm-256color
 font=DejaVu Sans Mono:size=12
@@ -576,7 +590,7 @@ EOF
     fi
 
     # 7. Live reload if labwc is running
-    if pidof labwc >/dev/null 2>&1; then
+    if labwc_live; then
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-0}"
         export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
         LABWC=$(pidof labwc | awk '{print $1}')
@@ -587,7 +601,7 @@ EOF
         sleep 0.2
         DBUS=$(tr '\0' '\n' < "/proc/$LABWC/environ" 2>/dev/null | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n1 || true)
         setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" NO_AT_BRIDGE=1 \
-            ${DBUS:+"$DBUS"} waybar -c /etc/xdg/waybar-cascadia/config.jsonc -s /etc/xdg/waybar-cascadia/style.css \
+            ${DBUS:+"$DBUS"} waybar -c "$WAYBAR_DIR/config.jsonc" -s "$WAYBAR_DIR/style.css" \
             >/tmp/waybar.log 2>&1 </dev/null &
         # shellcheck disable=SC2046
         setsid env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \

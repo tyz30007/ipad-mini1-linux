@@ -84,8 +84,9 @@ index 988b6f7..40b3e6e 100644
  # SPDX-License-Identifier: GPL-2.0-only
  obj-$(CONFIG_VIDEO_APPLE_H4ISP) += apple-h4isp.o
 +obj-$(CONFIG_VIDEO_APPLE_VXD) += vxd/
---- /home/malc/.gemini/antigravity-cli/brain/edf574f7-4bf9-4cef-9f03-058d45b31d79/scratch/orchard-vxd/drivers/media/platform/apple/vxd/apple-vxd-core.c	2026-12-12 12:19:10.469027593 +1100
-+++ /home/malc/ipad-mini1/cascadia-main/devices/a5/patches/files/drivers/media/platform/apple/vxd/apple-vxd-core.c	2026-12-12 12:23:14.233022194 +1100
+diff --git a/devices/a5/patches/files/drivers/media/platform/apple/vxd/apple-vxd-core.c b/devices/a5/patches/files/drivers/media/platform/apple/vxd/apple-vxd-core.c
+--- a/devices/a5/patches/files/drivers/media/platform/apple/vxd/apple-vxd-core.c
++++ b/devices/a5/patches/files/drivers/media/platform/apple/vxd/apple-vxd-core.c
 @@ -547,6 +547,22 @@
  };
  
