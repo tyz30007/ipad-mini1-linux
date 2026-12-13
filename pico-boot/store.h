@@ -8,6 +8,10 @@
 #define STORE_MAGIC		"P105BOOT"
 #define STORE_VERSION		1u
 #define STORE_MAX_ITEMS		8
+#ifndef PICO_FLASH_SIZE_BYTES
+#define PICO_FLASH_SIZE_BYTES	(16u * 1024u * 1024u)
+#endif
+#define STORE_MAX_TOTAL		(PICO_FLASH_SIZE_BYTES - STORE_FLASH_OFFSET)
 
 /* Little-endian, 4096-byte header block, then the items, each 4 KiB aligned. */
 struct store_item {

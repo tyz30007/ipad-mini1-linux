@@ -8,7 +8,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PR_REPO="${PR_REPO:-/home/malc/ipad-mini1/cascadia-pr}"
+PR_REPO="${PR_REPO:-$(cd "$SCRIPT_DIR/../.." && pwd)/cascadia-pr}"
+MAIN_REPO="${MAIN_REPO:-$(cd "$SCRIPT_DIR/../.." && pwd)/cascadia-main}"
 TARGET="${TARGET:-root@10.55.0.2}"
 RUN_HOST=1
 RUN_HW=1
@@ -54,7 +55,17 @@ if [ "$RUN_HOST" = 1 ]; then
     run_branch_test a5-m2scaler       tests/test-m2scaler-crop.py            "PR #111"
     run_branch_test a5-m2scaler       tests/test-m2scaler-csc.py             "PR #111"
     run_branch_test a5-m2scaler       tests/test-m2scaler-ratio.py           "PR #111"
-    echo "  ALL 7 HOST REGRESSION TESTS PASSED"
+    if [ -d "$MAIN_REPO/devices/a5/tests" ]; then
+        echo "--> [device] malc-device : tests/test-pmu-charger-faults.py"
+        python3 "$MAIN_REPO/devices/a5/tests/test-pmu-charger-faults.py"
+        echo "--> [device] malc-device : tests/test-m2scaler-bpl.py"
+        python3 "$MAIN_REPO/devices/a5/tests/test-m2scaler-bpl.py"
+        echo "--> [device] malc-device : tests/test-apple-mtd-detach.py"
+        python3 "$MAIN_REPO/devices/a5/tests/test-apple-mtd-detach.py"
+    fi
+    echo "--> [resil ] ipad-mini1-linux : tests/test-resilience.py"
+    python3 "$SCRIPT_DIR/test-resilience.py"
+    echo "  ALL HOST REGRESSION TESTS PASSED"
 fi
 
 if [ "$RUN_HW" = 1 ]; then

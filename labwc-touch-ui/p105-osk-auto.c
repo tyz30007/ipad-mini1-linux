@@ -298,7 +298,7 @@ int main(void)
 				memcpy(&slen, pay + 8, 4);
 				fprintf(stderr, "p105-osk-auto: wl_display error oid=%u code=%u msg=%.*s\n",
 					err_oid, err_code,
-					(int)(slen > 0 && 12 + slen <= paylen ? slen - 1 : 0),
+					(int)(slen > 0 && slen <= paylen - 12 ? slen - 1 : 0),
 					(const char *)(pay + 12));
 				g_quit = 1;
 				break;
@@ -306,7 +306,7 @@ int main(void)
 				uint32_t name, slen;
 				memcpy(&name, pay, 4);
 				memcpy(&slen, pay + 4, 4);
-				if (slen > 0 && 8 + slen <= paylen) {
+				if (slen > 0 && slen <= paylen - 8 && pay[8 + slen - 1] == '\0') {
 					const char *iface = (const char *)(pay + 8);
 					if (!strcmp(iface, "wl_seat")) {
 						seat_name = name;

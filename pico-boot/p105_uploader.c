@@ -29,6 +29,7 @@
 #include "hardware/irq.h"
 #include "hardware/structs/usb.h"
 #include "hardware/structs/watchdog.h"
+#include "hardware/watchdog.h"
 #include "tusb.h"
 #include "host/usbh.h"
 
@@ -71,12 +72,24 @@ static char serial_ascii[128];
 
 /* Parsed store item pointers into XIP flash. */
 struct boot_images {
-	const uint8_t *ibss;   uint32_t ibss_len;
-	const uint8_t *ibec;   uint32_t ibec_len;
-	const uint8_t *bundle; uint32_t bundle_len;
-	const uint8_t *loader; uint32_t loader_len;
+	const uint8_t *ibss;      uint32_t ibss_len;
+	const uint8_t *ibec;      uint32_t ibec_len;
+	const uint8_t *bundle;    uint32_t bundle_len;
+	const uint8_t *loader;    uint32_t loader_len;
+	const uint8_t *fb_bundle; uint32_t fb_bundle_len;
+	const uint8_t *fb_loader; uint32_t fb_loader_len;
 };
 static struct boot_images g_img;
+
+/*
+ * RP2040 watchdog_hw->scratch[0..1] are untouched by the bootrom and by
+ * Slot 0 (8942.uf2 only writes scratch[4]). If the iPad WDT-resets back
+ * into stock SecureROM DFU within FALLBACK_WINDOW_US after a primary
+ * stage-1 upload, Slot 1 plants this token and WDT-reboots into Slot 0 so
+ * checkm8 re-pwns the iPad and Slot 1 uploads the slim-kexec fallback.
+ */
+#define FALLBACK_MAGIC		0x50313035u
+#define FALLBACK_WINDOW_US	(30LL * 1000000LL)
 
 /* Attached device state updated by TinyUSB callbacks. */
 static volatile bool g_mounted = false;
@@ -167,7 +180,7 @@ static bool load_and_verify_store(void)
 	copy.hdr_crc32 = 0;
 	if (crc32_zlib((const uint8_t *)&copy, sizeof(copy)) != h->hdr_crc32 ||
 	    h->version != STORE_VERSION || h->count > STORE_MAX_ITEMS ||
-	    h->total > 15u * 1024u * 1024u) {
+	    h->total < 4096u || h->total > STORE_MAX_TOTAL) {
 		printf("[store] FAIL: bad header\n");
 		return false;
 	}
@@ -175,7 +188,7 @@ static bool load_and_verify_store(void)
 	memset(&g_img, 0, sizeof(g_img));
 	for (uint32_t i = 0; i < h->count; i++) {
 		const struct store_item *it = &h->item[i];
-		if (it->offset < 4096u || it->offset + it->size > h->total) {
+		if (it->offset < 4096u || it->size > h->total || it->offset > h->total - it->size) {
 			printf("[store] FAIL: item %lu bounds\n", (unsigned long)i);
 			return false;
 		}
@@ -205,6 +218,10 @@ static bool load_and_verify_store(void)
 			g_img.bundle = ptr; g_img.bundle_len = it->size;
 		} else if (strncmp(it->name, "loader", 24) == 0) {
 			g_img.loader = ptr; g_img.loader_len = it->size;
+		} else if (strncmp(it->name, "fb_bundle", 24) == 0) {
+			g_img.fb_bundle = ptr; g_img.fb_bundle_len = it->size;
+		} else if (strncmp(it->name, "fb_loader", 24) == 0) {
+			g_img.fb_loader = ptr; g_img.fb_loader_len = it->size;
 		}
 	}
 
@@ -552,15 +569,24 @@ static bool recovery_send_blob(uint8_t daddr, const char *name, const uint8_t *s
 }
 
 /* Stage 3 & 4: send bundle + loader to iBEC in Recovery mode (appleusb.py _send_recovery). */
-static bool stage_recovery_boot(uint8_t daddr, uint16_t pid)
+static bool stage_recovery_boot(uint8_t daddr, uint16_t pid, bool use_fallback)
 {
+	const uint8_t *bundle = (use_fallback && g_img.fb_bundle) ? g_img.fb_bundle : g_img.bundle;
+	uint32_t bundle_len   = (use_fallback && g_img.fb_bundle) ? g_img.fb_bundle_len : g_img.bundle_len;
+	const uint8_t *loader = (use_fallback && g_img.fb_loader) ? g_img.fb_loader : g_img.loader;
+	uint32_t loader_len   = (use_fallback && g_img.fb_loader) ? g_img.fb_loader_len : g_img.loader_len;
+
+	if (use_fallback && g_img.fb_bundle)
+		printf("[stage3] FALLBACK mode: sending slim-kexec bundle (%lu bytes)\n",
+		       (unsigned long)bundle_len);
+
 	if (pid > 0x1281u) {
 		/* Set interface 1 alternate setting 1 (matches appleusb.py). */
 		(void)usb_ctrl(daddr, 0x01, 11, 1, 1, NULL, 0, 2000, NULL);
 	}
 
 	uint8_t ep4_pid = 0;
-	if (!recovery_send_blob(daddr, "bundle", g_img.bundle, g_img.bundle_len, &ep4_pid))
+	if (!recovery_send_blob(daddr, "bundle", bundle, bundle_len, &ep4_pid))
 		return false;
 
 	pump_ms(1000);
@@ -570,7 +596,7 @@ static bool stage_recovery_boot(uint8_t daddr, uint16_t pid)
 		return true;
 	}
 
-	if (!recovery_send_blob(daddr, "loader", g_img.loader, g_img.loader_len, &ep4_pid)) {
+	if (!recovery_send_blob(daddr, "loader", loader, loader_len, &ep4_pid)) {
 		if (!g_mounted) {
 			printf("[stage3] iBEC left USB during loader (autogo launched Linux!)\n");
 			return true;
@@ -587,22 +613,37 @@ int main(void)
 	/* Disable any watchdog left armed by Slot 0 (8942 enables a 10 s watchdog). */
 	hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);
 
+	bool use_fallback = false;
+	if (watchdog_hw->scratch[0] == FALLBACK_MAGIC &&
+	    watchdog_hw->scratch[1] == ~FALLBACK_MAGIC) {
+		use_fallback = true;
+	}
+	watchdog_hw->scratch[0] = 0;
+	watchdog_hw->scratch[1] = 0;
+
 	gpio_init(LED_PIN);
 	gpio_set_dir(LED_PIN, GPIO_OUT);
 	gpio_put(LED_PIN, 0);
 
 	stdio_uart_init();
 	printf("\n== p105_uploader (RP2040 USB Host) built " __DATE__ " " __TIME__ "\n");
+	if (use_fallback)
+		printf("[fallback] activated from Slot 0 handback\n");
 
 	if (!load_and_verify_store()) {
 		for (;;)
 			led_blink_pattern(3, 120, 120, 700);
+	}
+	if (use_fallback && (!g_img.fb_bundle || !g_img.fb_loader)) {
+		printf("[fallback] no fb_bundle/fb_loader in store; using primary\n");
+		use_fallback = false;
 	}
 
 	tusb_init();
 	printf("[usb] host started, waiting for iPad...\n");
 
 	bool booted = false;
+	absolute_time_t primary_boot_time = nil_time;
 	uint8_t handled_daddr = 0;
 
 	for (;;) {
@@ -644,7 +685,22 @@ int main(void)
 					handled_daddr = daddr;
 				}
 			} else if (strstr(serial_ascii, "SRTG:") != NULL) {
-				/* Stock SecureROM DFU without PWND -- do not send iBEC. */
+				/*
+				 * Stock SecureROM DFU without PWND. If this arrived shortly
+				 * after primary stage-1 boot and a fallback slim-kexec image
+				 * is stored, plant the scratch token and reboot the RP2040
+				 * into Slot 0 (8942_chained) to re-pwn automatically.
+				 */
+				if (booted && !use_fallback && g_img.fb_bundle && g_img.fb_loader &&
+				    !is_nil_time(primary_boot_time) &&
+				    absolute_time_diff_us(primary_boot_time, get_absolute_time()) <= FALLBACK_WINDOW_US) {
+					printf("[fallback] iPad returned to DFU within 30s; rebooting into Slot 0 for slim-kexec\n");
+					watchdog_hw->scratch[0] = FALLBACK_MAGIC;
+					watchdog_hw->scratch[1] = ~FALLBACK_MAGIC;
+					watchdog_reboot(0, 0, 1);
+					for (;;)
+						tight_loop_contents();
+				}
 				printf("[dfu] stock DFU (SRTG present, no PWND) -- waiting for pwned DFU\n");
 				led_blink_pattern(2, 120, 120, 700);
 			} else {
@@ -655,8 +711,10 @@ int main(void)
 				}
 			}
 		} else if (pid >= PID_RECOVERY_MIN && pid <= PID_RECOVERY_MAX) {
-			if (stage_recovery_boot(daddr, pid)) {
+			if (stage_recovery_boot(daddr, pid, use_fallback)) {
 				booted = true;
+				if (!use_fallback)
+					primary_boot_time = get_absolute_time();
 				gpio_put(LED_PIN, 1);
 				handled_daddr = daddr;
 			} else {

@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -59,6 +60,7 @@
 #define RUN_DIR           "/run/p105-taskmgr"
 #define STATE_FILE        RUN_DIR "/state.json"
 #define PAUSED_FILE       RUN_DIR "/paused"
+#define PAUSED_LOCK_FILE  RUN_DIR "/paused.lock"
 #define FOCUSED_FILE      RUN_DIR "/focused"
 #define WATCHDOG_OFF_FILE RUN_DIR "/watchdog-off"
 #define FREEZE_IDLE_FILE  RUN_DIR "/freeze-idle"
@@ -357,18 +359,22 @@ static int safe_signal_pid(pid_t pid, unsigned long long expect_start, int sig)
 		return (rc == 0) ? 0 : -1;
 	}
 
-	/* Fallback if kernel lacks pidfd */
-	return (kill(pid, sig) == 0) ? 0 : -1;
+	/* Fallback ONLY when kernel lacks pidfd_open (never on ESRCH/EPERM) */
+	if (errno == ENOSYS)
+		return (kill(pid, sig) == 0) ? 0 : -1;
+	return -1;
 }
 
 static const char *const PROTECTED_COMMS[] = {
 	"p105-stage2", "init", "busybox",
-	"labwc", "waybar", "swaybg", "wvkbd-mobintl", "fuzzel",
-	"autorotate", "osk-auto", "p105-osk-auto",
-	"p105-taskmgr", "p105-taskmgr-ui", "p105-menu", "p105-standby",
+	"labwc", "Xwayland", "waybar", "swaybg", "wvkbd-mobintl", "fuzzel",
+	"autorotate", "osk-auto", "p105-osk-auto", "omarchy-osk-aut",
+	"p105-taskmgr", "p105-taskmgr-ui", "omarchy-taskmgr", "omarchy-taskmg",
+	"p105-menu", "omarchy-menu", "p105-standby",
 	"task-killer", "p105-keys", "z2-boot", "screenpad", "fbkeyboard",
-	"seatd", "udevd", "dbus-daemon", "dbus-run-sessio",
-	"dropbear", "sshd", "sftp-server", "login",
+	"seatd", "udevd", "mdev", "dbus-daemon", "dbus-run-sessio",
+	"dropbear", "sshd", "sftp-server", "login", "getty",
+	"crond", "syslogd", "klogd", "acpid", "ntpd",
 	"wpa_supplicant", "udhcpc", "dhcpcd", "bluetoothd",
 	"pipewire", "pipewire-pulse", "wireplumber",
 	NULL
@@ -442,6 +448,25 @@ static int proc_matches_app_id(const struct proc_info *p, const char *app_id)
 
 /* ---- Paused list persistence --------------------------------------------- */
 
+static int paused_lock_acquire(void)
+{
+	int fd;
+
+	ensure_run_dir();
+	fd = open(PAUSED_LOCK_FILE, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+	if (fd >= 0)
+		(void)flock(fd, LOCK_EX);
+	return fd;
+}
+
+static void paused_lock_release(int fd)
+{
+	if (fd >= 0) {
+		(void)flock(fd, LOCK_UN);
+		close(fd);
+	}
+}
+
 static int load_paused(struct paused_entry *arr, int maxn)
 {
 	FILE *f = fopen(PAUSED_FILE, "r");
@@ -455,12 +480,16 @@ static int load_paused(struct paused_entry *arr, int maxn)
 		unsigned long long st = 0;
 		char comm[32] = "";
 		if (sscanf(line, "%d %llu %d %31s", &pid, &st, &af, comm) >= 3) {
-			/* Prune dead or recycled PIDs on load */
+			/*
+			 * Prune only dead or recycled PIDs (keep entries while
+			 * starttime still matches even if transiently in 'D'
+			 * state on its way to 'T', preventing orphaned frozen apps).
+			 */
 			unsigned long long cur_st = 0;
 			char cur_state = 0;
 			if (read_proc_stat((pid_t)pid, NULL, &cur_state, &cur_st,
 					   NULL, NULL, 0) == 0 &&
-			    cur_st == st && cur_state == 'T') {
+			    cur_st == st && cur_state != 'Z' && cur_state != 'X') {
 				arr[n].pid = (pid_t)pid;
 				arr[n].starttime = st;
 				arr[n].auto_frozen = (af >= FREEZE_MANUAL && af <= FREEZE_BLANKED)
@@ -580,16 +609,18 @@ static int scan_procs(struct proc_info *procs, int maxn, const char *focused_app
 
 		if (p->pid == my_pid || is_protected_comm(p->comm))
 			prot = 1;
-		/* Protect SSH sessions and console login shells */
+		/* Protect SSH sessions, ACM/glass getty rescue shells, and login shells */
 		if (!prot && (strcmp(p->comm, "sh") == 0 || strcmp(p->comm, "ash") == 0 ||
 			      strcmp(p->comm, "bash") == 0)) {
 			if (p->ppid <= 1 ||
 			    is_descendant_of_comm(procs, n, i, "dropbear") ||
 			    is_descendant_of_comm(procs, n, i, "login") ||
+			    is_descendant_of_comm(procs, n, i, "getty") ||
 			    is_descendant_of_comm(procs, n, i, "sshd"))
 				prot = 1;
 		}
-		if (!prot && is_descendant_of_comm(procs, n, i, "dropbear"))
+		if (!prot && (is_descendant_of_comm(procs, n, i, "dropbear") ||
+			      is_descendant_of_comm(procs, n, i, "getty")))
 			prot = 1;
 		/* Protect the shell wrapper launched by desktop-labwc */
 		if (!prot && strcmp(p->comm, "sh") == 0 &&
@@ -750,20 +781,44 @@ static int collect_family(const struct proc_info *procs, int n, pid_t root_pid,
 	return count;
 }
 
+static int family_has_focused(const struct proc_info *procs,
+			      const int *fam, int nf)
+{
+	for (int k = 0; k < nf; k++) {
+		if (procs[fam[k]].is_focused)
+			return 1;
+	}
+	return 0;
+}
+
+static int is_gui_session_app(const struct proc_info *procs, int n, int idx)
+{
+	/*
+	 * Allow-list for automatic freeze/kill: only processes launched under
+	 * the labwc Wayland compositor session. Console gettys, USB-ACM rescue
+	 * shells, SSH jobs, and background system services outside labwc are
+	 * never automatically stopped or killed.
+	 */
+	return is_descendant_of_comm(procs, n, idx, "labwc");
+}
+
 static int freeze_family(pid_t root_pid, int auto_frozen)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	int fam[64];
 	char focused[128];
 	int npaused, nprocs, nfam, froze = 0;
+	int lfd = paused_lock_acquire();
 
 	read_focused_file(focused, sizeof(focused));
 	npaused = load_paused(paused, MAX_PAUSED);
 	nprocs = scan_procs(procs, MAX_PROCS, focused, paused, npaused);
 	nfam = collect_family(procs, nprocs, root_pid, fam, 64);
-	if (nfam == 0)
+	if (nfam == 0) {
+		paused_lock_release(lfd);
 		return -1;
+	}
 
 	/* Stop children before parent so parent cannot respawn during stop */
 	for (int i = nfam - 1; i >= 0; i--) {
@@ -801,16 +856,18 @@ static int freeze_family(pid_t root_pid, int auto_frozen)
 	}
 	if (froze > 0)
 		save_paused(paused, npaused);
+	paused_lock_release(lfd);
 	return (froze > 0) ? froze : -1;
 }
 
 static int thaw_family(pid_t root_pid)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	int fam[64];
 	char focused[128];
 	int npaused, nprocs, nfam, thawed = 0;
+	int lfd = paused_lock_acquire();
 
 	read_focused_file(focused, sizeof(focused));
 	npaused = load_paused(paused, MAX_PAUSED);
@@ -839,15 +896,17 @@ static int thaw_family(pid_t root_pid)
 		}
 	}
 	save_paused(paused, npaused);
+	paused_lock_release(lfd);
 	return thawed;
 }
 
 static int thaw_all_paused(int only_auto)
 {
-	struct paused_entry paused[MAX_PAUSED];
+	static struct paused_entry paused[MAX_PAUSED];
+	static struct paused_entry remain[MAX_PAUSED];
+	int lfd = paused_lock_acquire();
 	int npaused = load_paused(paused, MAX_PAUSED);
 	int kept = 0, thawed = 0;
-	struct paused_entry remain[MAX_PAUSED];
 
 	for (int i = 0; i < npaused; i++) {
 		if (only_auto && paused[i].auto_frozen == FREEZE_MANUAL) {
@@ -858,15 +917,17 @@ static int thaw_all_paused(int only_auto)
 			thawed++;
 	}
 	save_paused(remain, kept);
+	paused_lock_release(lfd);
 	return thawed;
 }
 
 static int thaw_by_reason(int reason)
 {
-	struct paused_entry paused[MAX_PAUSED];
+	static struct paused_entry paused[MAX_PAUSED];
+	static struct paused_entry remain[MAX_PAUSED];
+	int lfd = paused_lock_acquire();
 	int npaused = load_paused(paused, MAX_PAUSED);
 	int kept = 0, thawed = 0;
-	struct paused_entry remain[MAX_PAUSED];
 
 	for (int i = 0; i < npaused; i++) {
 		if (paused[i].auto_frozen != reason) {
@@ -878,6 +939,7 @@ static int thaw_by_reason(int reason)
 	}
 	if (kept != npaused)
 		save_paused(remain, kept);
+	paused_lock_release(lfd);
 	return thawed;
 }
 
@@ -899,20 +961,23 @@ static int is_screen_blanked(void)
 
 static int kill_family(pid_t root_pid)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	int fam[64];
 	pid_t pids[64];
 	unsigned long long starts[64];
 	char focused[128];
 	int npaused, nprocs, nfam;
+	int lfd = paused_lock_acquire();
 
 	read_focused_file(focused, sizeof(focused));
 	npaused = load_paused(paused, MAX_PAUSED);
 	nprocs = scan_procs(procs, MAX_PROCS, focused, paused, npaused);
 	nfam = collect_family(procs, nprocs, root_pid, fam, 64);
-	if (nfam == 0)
+	if (nfam == 0) {
+		paused_lock_release(lfd);
 		return -1;
+	}
 
 	/* Thaw first (frozen processes cannot handle SIGTERM), then SIGTERM */
 	for (int i = 0; i < nfam; i++) {
@@ -928,6 +993,7 @@ static int kill_family(pid_t root_pid)
 		}
 	}
 	save_paused(paused, npaused);
+	paused_lock_release(lfd);
 
 	/* Wait up to 2.5 s for graceful exit, then escalate to SIGKILL */
 	for (int step = 0; step < 25; step++) {
@@ -1115,19 +1181,21 @@ static int wl_process_events(int wl_fd, uint8_t *buf, size_t *buflen, size_t buf
 			uint32_t name, slen, ver;
 			memcpy(&name, pay, 4);
 			memcpy(&slen, pay + 4, 4);
-			size_t sbytes = ((slen + 3) / 4) * 4;
-			if (8 + sbytes + 4 <= plen && slen > 0) {
-				const char *iface = (const char *)(pay + 8);
-				memcpy(&ver, pay + 8 + sbytes, 4);
-				if (!*ftm_bound &&
-				    strncmp(iface, "zwlr_foreign_toplevel_manager_v1",
-					    slen - 1) == 0 &&
-				    slen - 1 == strlen("zwlr_foreign_toplevel_manager_v1")) {
-					uint32_t bind_ver = (ver > 3) ? 3 : ver;
-					wl_send_bind(wl_fd, name,
-						     "zwlr_foreign_toplevel_manager_v1",
-						     bind_ver, WL_FTM_ID);
-					*ftm_bound = 1;
+			if (slen > 0 && slen <= plen - 12) {
+				size_t sbytes = (((size_t)slen + 3u) / 4u) * 4u;
+				if (sbytes <= plen - 12) {
+					const char *iface = (const char *)(pay + 8);
+					memcpy(&ver, pay + 8 + sbytes, 4);
+					if (!*ftm_bound &&
+					    strncmp(iface, "zwlr_foreign_toplevel_manager_v1",
+						    slen - 1) == 0 &&
+					    slen - 1 == strlen("zwlr_foreign_toplevel_manager_v1")) {
+						uint32_t bind_ver = (ver > 3) ? 3 : ver;
+						wl_send_bind(wl_fd, name,
+							     "zwlr_foreign_toplevel_manager_v1",
+							     bind_ver, WL_FTM_ID);
+						*ftm_bound = 1;
+					}
 				}
 			}
 		} else if (oid == WL_FTM_ID && op == 0 && plen >= 4) {
@@ -1142,8 +1210,8 @@ static int wl_process_events(int wl_fd, uint8_t *buf, size_t *buflen, size_t buf
 					/* title(string) */
 					uint32_t slen;
 					memcpy(&slen, pay, 4);
-					if (4 + slen <= plen && slen > 0) {
-						size_t cp = slen - 1;
+					if (slen > 0 && (size_t)slen <= plen - 4) {
+						size_t cp = (size_t)slen - 1;
 						if (cp >= sizeof(t->pend_title))
 							cp = sizeof(t->pend_title) - 1;
 						memcpy(t->pend_title, pay + 4, cp);
@@ -1153,8 +1221,8 @@ static int wl_process_events(int wl_fd, uint8_t *buf, size_t *buflen, size_t buf
 					/* app_id(string) */
 					uint32_t slen;
 					memcpy(&slen, pay, 4);
-					if (4 + slen <= plen && slen > 0) {
-						size_t cp = slen - 1;
+					if (slen > 0 && (size_t)slen <= plen - 4) {
+						size_t cp = (size_t)slen - 1;
 						if (cp >= sizeof(t->pend_app_id))
 							cp = sizeof(t->pend_app_id) - 1;
 						memcpy(t->pend_app_id, pay + 4, cp);
@@ -1166,8 +1234,8 @@ static int wl_process_events(int wl_fd, uint8_t *buf, size_t *buflen, size_t buf
 					memcpy(&alen, pay, 4);
 					t->pend_activated = 0;
 					t->pend_minimized = 0;
-					if (4 + alen <= plen) {
-						for (uint32_t k = 0; k + 4 <= alen; k += 4) {
+					if ((size_t)alen <= plen - 4) {
+						for (size_t k = 0; k + 4 <= (size_t)alen; k += 4) {
 							uint32_t st;
 							memcpy(&st, pay + 4 + k, 4);
 							if (st == 1) /* MINIMIZED */
@@ -1236,7 +1304,7 @@ static void compute_thresholds(long total_kb, long *elev_enter, long *elev_exit,
 	*resume_avail = res;
 }
 
-/* Find largest unfocused, unpaused, non-protected user process (group leader) */
+/* Find largest unfocused, unpaused, non-protected labwc user app family */
 static pid_t pick_heaviest_victim(const struct proc_info *procs, int n,
 				  int allow_paused, long min_rss_kb)
 {
@@ -1247,15 +1315,19 @@ static pid_t pick_heaviest_victim(const struct proc_info *procs, int n,
 		const struct proc_info *p = &procs[i];
 		if (p->is_protected || p->is_focused)
 			continue;
+		if (!is_gui_session_app(procs, n, i))
+			continue;
 		if (!allow_paused && p->is_paused)
 			continue;
 		/* Prefer the top-most non-protected ancestor in a process tree */
 		int pi = find_proc_idx(procs, n, p->ppid);
 		if (pi >= 0 && !procs[pi].is_protected)
 			continue;
-		/* Sum RSS of the whole non-protected family */
+		/* Sum RSS of the whole non-protected family; skip if any member is focused */
 		int fam[64];
 		int nf = collect_family(procs, n, p->pid, fam, 64);
+		if (nf == 0 || family_has_focused(procs, fam, nf))
+			continue;
 		long fam_rss = 0;
 		for (int k = 0; k < nf; k++)
 			fam_rss += procs[fam[k]].rss_kb;
@@ -1270,8 +1342,8 @@ static pid_t pick_heaviest_victim(const struct proc_info *procs, int n,
 static void resume_focused_or_visible_if_paused(const struct toplevel *tls,
 						const char *focused_app)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	int npaused, nprocs, resumed = 0;
 
 	npaused = load_paused(paused, MAX_PAUSED);
@@ -1311,8 +1383,8 @@ static void resume_focused_or_visible_if_paused(const struct toplevel *tls,
 static int freeze_minimized_apps(const struct toplevel *tls,
 				 const char *focused_app, int64_t now)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	int npaused = load_paused(paused, MAX_PAUSED);
 	int nprocs = scan_procs(procs, MAX_PROCS, focused_app, paused, npaused);
 	int froze_apps = 0;
@@ -1343,10 +1415,16 @@ static int freeze_minimized_apps(const struct toplevel *tls,
 			if (procs[p].is_protected || procs[p].is_focused ||
 			    procs[p].is_paused)
 				continue;
+			if (!is_gui_session_app(procs, nprocs, p))
+				continue;
 			int pi = find_proc_idx(procs, nprocs, procs[p].ppid);
 			if (pi >= 0 && !procs[pi].is_protected)
 				continue;
 			if (proc_matches_app_id(&procs[p], tls[i].app_id)) {
+				int fam[64];
+				int nf = collect_family(procs, nprocs, procs[p].pid, fam, 64);
+				if (nf == 0 || family_has_focused(procs, fam, nf))
+					continue;
 				if (freeze_family(procs[p].pid, FREEZE_MINIMIZED) > 0) {
 					fprintf(stderr,
 						"p105-taskmgr: minimized -> froze %s (pid %d)\n",
@@ -1362,8 +1440,8 @@ static int freeze_minimized_apps(const struct toplevel *tls,
 
 static int freeze_all_for_blank(const char *focused_app)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	int npaused = load_paused(paused, MAX_PAUSED);
 	int nprocs = scan_procs(procs, MAX_PROCS, focused_app, paused, npaused);
 	int count = 0;
@@ -1371,6 +1449,8 @@ static int freeze_all_for_blank(const char *focused_app)
 	for (int i = 0; i < nprocs; i++) {
 		const struct proc_info *p = &procs[i];
 		if (p->is_protected || p->is_paused)
+			continue;
+		if (!is_gui_session_app(procs, nprocs, i))
 			continue;
 		int pi = find_proc_idx(procs, nprocs, p->ppid);
 		if (pi >= 0 && !procs[pi].is_protected)
@@ -1381,12 +1461,21 @@ static int freeze_all_for_blank(const char *focused_app)
 	return count;
 }
 
+static void set_defensive_oom_adj(void)
+{
+	int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)!write(fd, "-500\n", 5);
+		close(fd);
+	}
+}
+
 static int cmd_daemon(void)
 {
-	uint8_t wl_buf[16384];
+	static uint8_t wl_buf[16384];
 	size_t wl_buflen = 0;
 	int wl_fd = -1, ftm_bound = 0;
-	struct toplevel tls[MAX_TOPLEVELS];
+	static struct toplevel tls[MAX_TOPLEVELS];
 	char focused_app[128] = "";
 	char last_json[384] = "";
 	enum pressure_level lvl = LVL_CALM;
@@ -1394,13 +1483,25 @@ static int cmd_daemon(void)
 	int was_blanked = 0, blank_ticks = 0;
 	int64_t next_tick = 0, next_wl_retry = 0;
 	char pid_s[32];
+	struct sigaction sa;
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
-	signal(SIGTERM, on_signal);
-	signal(SIGINT, on_signal);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
+	set_defensive_oom_adj();
 
 	ensure_run_dir();
+	/* Recover any auto-frozen apps left stopped by a prior crash/restart */
+	{
+		int recovered = thaw_all_paused(1);
+		if (recovered > 0)
+			fprintf(stderr, "p105-taskmgr: thawed %d stale auto-frozen process(es) on startup\n",
+				recovered);
+	}
 	snprintf(pid_s, sizeof(pid_s), "%d\n", (int)getpid());
 	write_atomic(PID_FILE, pid_s, strlen(pid_s));
 	memset(tls, 0, sizeof(tls));
@@ -1534,7 +1635,7 @@ static int cmd_daemon(void)
 		int npaused = load_paused(paused, MAX_PAUSED);
 
 		if (watchdog_enabled && emerg_streak >= CRIT_TICKS_NEEDED) {
-			struct proc_info procs[MAX_PROCS];
+			static struct proc_info procs[MAX_PROCS];
 			int nprocs = scan_procs(procs, MAX_PROCS, focused_app,
 						paused, npaused);
 			pid_t vic = pick_heaviest_victim(procs, nprocs, 1,
@@ -1551,7 +1652,7 @@ static int cmd_daemon(void)
 				npaused = load_paused(paused, MAX_PAUSED);
 			}
 		} else if (watchdog_enabled && crit_streak >= CRIT_TICKS_NEEDED) {
-			struct proc_info procs[MAX_PROCS];
+			static struct proc_info procs[MAX_PROCS];
 			int nprocs = scan_procs(procs, MAX_PROCS, focused_app,
 						paused, npaused);
 			pid_t vic = pick_heaviest_victim(procs, nprocs, 0,
@@ -1569,14 +1670,27 @@ static int cmd_daemon(void)
 				npaused = load_paused(paused, MAX_PAUSED);
 			}
 		} else if (watchdog_enabled && ok_streak >= RESUME_TICKS_OK && npaused > 0) {
-			/* Resume one pressure-frozen app at a time */
+			/* Resume one whole pressure-frozen app family at a time */
+			static struct proc_info procs[MAX_PROCS];
+			int nprocs = scan_procs(procs, MAX_PROCS, focused_app,
+						paused, npaused);
 			for (int i = 0; i < npaused; i++) {
 				if (paused[i].auto_frozen == FREEZE_PRESSURE) {
+					pid_t root_pid = paused[i].pid;
+					int cur = find_proc_idx(procs, nprocs, root_pid);
+					for (int d = 0; d < 16 && cur >= 0; d++) {
+						int pi = find_proc_idx(procs, nprocs, procs[cur].ppid);
+						if (pi < 0 || procs[pi].is_protected)
+							break;
+						cur = pi;
+						root_pid = procs[cur].pid;
+					}
 					fprintf(stderr,
-						"p105-taskmgr: healthy (avail=%ldM) auto-resuming %s (pid %d)\n",
+						"p105-taskmgr: healthy (avail=%ldM) auto-resuming family %s (pid %d)\n",
 						m.avail_kb / 1024,
-						paused[i].comm, (int)paused[i].pid);
-					thaw_family(paused[i].pid);
+						cur >= 0 ? procs[cur].comm : paused[i].comm,
+						(int)root_pid);
+					thaw_family(root_pid);
 					ok_streak = 0;
 					npaused = load_paused(paused, MAX_PAUSED);
 					break;
@@ -1629,9 +1743,9 @@ static int cmp_app_row(const void *a, const void *b)
 
 static int cmd_list(void)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
-	struct app_row rows[MAX_PROCS];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
+	static struct app_row rows[MAX_PROCS];
 	char focused[128];
 	int npaused, nprocs, nrows = 0;
 
@@ -1710,8 +1824,8 @@ static int cmd_status(void)
 
 static int cmd_pause_bg(void)
 {
-	struct proc_info procs[MAX_PROCS];
-	struct paused_entry paused[MAX_PAUSED];
+	static struct proc_info procs[MAX_PROCS];
+	static struct paused_entry paused[MAX_PAUSED];
 	char focused[128];
 	int npaused, nprocs, count = 0;
 
@@ -1723,8 +1837,14 @@ static int cmd_pause_bg(void)
 		const struct proc_info *p = &procs[i];
 		if (p->is_protected || p->is_focused || p->is_paused)
 			continue;
+		if (!is_gui_session_app(procs, nprocs, i))
+			continue;
 		int pi = find_proc_idx(procs, nprocs, p->ppid);
 		if (pi >= 0 && !procs[pi].is_protected)
+			continue;
+		int fam[64];
+		int nf = collect_family(procs, nprocs, p->pid, fam, 64);
+		if (nf == 0 || family_has_focused(procs, fam, nf))
 			continue;
 		if (freeze_family(p->pid, 0) > 0)
 			count++;

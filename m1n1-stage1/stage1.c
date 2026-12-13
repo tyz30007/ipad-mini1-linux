@@ -11,8 +11,6 @@
 #include <stddef.h>
 #include "ppn_ro.h"
 #include "sha256.h"
-
-typedef uint32_t u32;
 #include "fb_text8.h"
 
 #define BG		0xFF102030u
@@ -31,6 +29,7 @@ typedef uint32_t u32;
 #define PAGE_SIZE	16384u
 #define SLOT_MAGIC	"P105SL01"
 #define MAX_SLOT_BLKS	6u
+#define SLOT_FLAG_INLINE_HDR	(1u << 0)
 
 struct slot_block_ref {
 	uint16_t bank;
@@ -231,7 +230,8 @@ static int fdt_patch_chosen(uint8_t *dtb, uint32_t initrd_start, uint32_t initrd
 
 static int read_stream(const struct ppn_ro_geo *geo, const struct slot_block_ref *blks,
 		       uint32_t nblks, uint32_t *cur_page_idx, uint8_t *dst,
-		       uint32_t total_bytes, uint8_t *scratch, sha256_ctx *sha)
+		       uint32_t total_bytes, uint8_t *scratch, sha256_ctx *sha,
+		       uint32_t *refresh_pages)
 {
 	uint32_t copied = 0;
 
@@ -240,27 +240,64 @@ static int read_stream(const struct ppn_ro_geo *geo, const struct slot_block_ref
 		uint32_t bidx = pidx / geo->slc_pages;
 		uint32_t p_in_blk = pidx % geo->slc_pages;
 		uint32_t chunk = total_bytes - copied;
+		int rc;
 
 		if (bidx >= nblks)
-			return -1;
+			return PPN_ERR_RANGE;
 		if (chunk > PAGE_SIZE)
 			chunk = PAGE_SIZE;
 
 		if (chunk == PAGE_SIZE) {
-			if (ppn_ro_read_slc_page(geo, blks[bidx].bank, blks[bidx].block,
-						 p_in_blk, dst + copied))
-				return -2;
+			rc = ppn_ro_read_slc_page(geo, blks[bidx].bank, blks[bidx].block,
+						  p_in_blk, dst + copied);
+			if (rc < 0)
+				return rc;
+			if (rc > 0)
+				(*refresh_pages)++;
 			sha256_update(sha, dst + copied, PAGE_SIZE);
 		} else {
-			if (ppn_ro_read_slc_page(geo, blks[bidx].bank, blks[bidx].block,
-						 p_in_blk, scratch))
-				return -2;
+			rc = ppn_ro_read_slc_page(geo, blks[bidx].bank, blks[bidx].block,
+						  p_in_blk, scratch);
+			if (rc < 0)
+				return rc;
+			if (rc > 0)
+				(*refresh_pages)++;
 			memcpy(dst + copied, scratch, chunk);
 			sha256_update(sha, dst + copied, chunk);
 		}
 		copied += chunk;
 		(*cur_page_idx)++;
 	}
+	return 0;
+}
+
+static int hdr_is_sane(const struct p105_slot_hdr *h, const struct ppn_ro_geo *geo)
+{
+	uint32_t i;
+
+	if (memcmp(h->magic, SLOT_MAGIC, 8) != 0)
+		return 0;
+	if (h->version != 1u && h->version != 2u)
+		return 0;
+	if (h->version == 1u && h->flags != 0u)
+		return 0;
+	if (h->version == 2u && (h->flags & ~SLOT_FLAG_INLINE_HDR) != 0u)
+		return 0;
+	if (h->num_blocks == 0u || h->num_blocks > MAX_SLOT_BLKS)
+		return 0;
+	if (h->zimage_len == 0u || h->dtb_len == 0u || h->cmdline_len >= 2048u)
+		return 0;
+	for (i = 0; i < h->num_blocks; i++) {
+		if (h->blocks[i].bank >= 4u || h->blocks[i].block >= geo->blocks)
+			return 0;
+	}
+	return 1;
+}
+
+static u32 fail_reset(int row, const char *msg)
+{
+	line(row, msg, ERR);
+	line(row + 1, "Resetting to DFU in 2.5s...", DIM);
 	return 0;
 }
 
@@ -272,8 +309,10 @@ u32 stage1_main(void)
 	char cmdline[2048];
 	sha256_ctx sha;
 	uint8_t digest[32];
-	uint32_t page_idx = 1;
-	int ret;
+	uint32_t page_idx = 0;
+	uint32_t refresh_pages = 0;
+	int found = 0;
+	int ret, i;
 
 	fb_text_fill(0, 0, FB_TEXT_W, FB_TEXT_H, BG);
 	line(0, "P105 m1n1-stage1 (bare-metal RO)", ACC);
@@ -281,60 +320,94 @@ u32 stage1_main(void)
 	ret = ppn_ro_init(&geo);
 	if (ret) {
 		line_hex(2, "PPN INIT ERR", (u32)(-ret), ERR);
-		return 0;
+		return fail_reset(3, "NAND init failed");
 	}
 	line_hex(1, "PPN SLC PGS", geo.slc_pages, FG);
 
-	/* Read boot-slot header from page 0 of first 0xbff0 reserved SLC block */
-	ret = ppn_ro_read_slc_page(&geo, default_slot_blocks[0].bank,
-				   default_slot_blocks[0].block, 0, hdr_page);
-	if (ret) {
-		line(2, "SLOT HDR READ ERR (blank?)", ERR);
-		return 0;
+	/*
+	 * Scan page 0 of all candidate 0xbff0 reserved blocks (trailing block
+	 * first so v2 commit-last headers win over any stale v1 block-0 copy).
+	 */
+	for (i = (int)MAX_SLOT_BLKS - 1; i >= 0; i--) {
+		struct p105_slot_hdr cand;
+
+		ret = ppn_ro_read_slc_page(&geo, default_slot_blocks[i].bank,
+					   default_slot_blocks[i].block, 0, hdr_page);
+		if (ret < 0)
+			continue;
+		memcpy(&cand, hdr_page, sizeof(cand));
+		if (!hdr_is_sane(&cand, &geo))
+			continue;
+		if (!found || (cand.version > hdr.version)) {
+			hdr = cand;
+			memcpy(cmdline, hdr_page + 0x100, hdr.cmdline_len);
+			cmdline[hdr.cmdline_len] = '\0';
+			if (ret > 0)
+				refresh_pages++;
+			found = 1;
+			if (hdr.version == 2u)
+				break;
+		}
 	}
 
-	memcpy(&hdr, hdr_page, sizeof(hdr));
-	if (memcmp(hdr.magic, SLOT_MAGIC, 8) != 0 || hdr.version != 1 ||
-	    hdr.num_blocks == 0 || hdr.num_blocks > MAX_SLOT_BLKS ||
-	    hdr.zimage_len == 0 || hdr.dtb_len == 0 || hdr.cmdline_len >= sizeof(cmdline)) {
+	if (!found) {
 		line(2, "NO VALID P105SL01 SLOT", ERR);
-		line(3, "Run update-boot-slot or slim loader", DIM);
-		return 0;
+		return fail_reset(3, "Run update-boot-slot or fallback");
 	}
 
-	memcpy(cmdline, hdr_page + 0x100, hdr.cmdline_len);
-	cmdline[hdr.cmdline_len] = '\0';
+	page_idx = (hdr.version == 1u || (hdr.flags & SLOT_FLAG_INLINE_HDR)) ? 1u : 0u;
 
 	line_hex(2, "ZIMG", hdr.zimage_len, FG);
 	line_hex(3, "DTB ", hdr.dtb_len, FG);
 	line_hex(4, "OVL ", hdr.overlay_len, FG);
 
 	sha256_init(&sha);
-	if (read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
-			(uint8_t *)ZIMAGE_PHYS, hdr.zimage_len, hdr_page, &sha) ||
-	    read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
-			(uint8_t *)DTB_PHYS, hdr.dtb_len, hdr_page, &sha) ||
-	    read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
-			(uint8_t *)OVERLAY_PHYS, hdr.overlay_len, hdr_page, &sha)) {
-		line(6, "NAND STREAM READ FAILED", ERR);
-		return 0;
+	if (hdr.version == 2u) {
+		/* v2 authenticates header metadata and the physical block list too */
+		sha256_update(&sha, (const uint8_t *)&hdr,
+			      offsetof(struct p105_slot_hdr, payload_sha256));
+		sha256_update(&sha, (const uint8_t *)&hdr.num_blocks, sizeof(hdr.num_blocks));
+		sha256_update(&sha, (const uint8_t *)hdr.blocks,
+			      hdr.num_blocks * sizeof(hdr.blocks[0]));
+	}
+
+	ret = read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
+			  (uint8_t *)ZIMAGE_PHYS, hdr.zimage_len, hdr_page, &sha,
+			  &refresh_pages);
+	if (!ret)
+		ret = read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
+				  (uint8_t *)DTB_PHYS, hdr.dtb_len, hdr_page, &sha,
+				  &refresh_pages);
+	if (!ret)
+		ret = read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
+				  (uint8_t *)OVERLAY_PHYS, hdr.overlay_len, hdr_page, &sha,
+				  &refresh_pages);
+	if (ret) {
+		if (ret == PPN_ERR_ERASED)
+			return fail_reset(6, "NAND PAGE ERASED (incomplete write)");
+		if (ret == PPN_ERR_RETIRED)
+			return fail_reset(6, "NAND BLOCK RETIRED");
+		if (ret == PPN_ERR_RANGE)
+			return fail_reset(6, "SLOT BLOCK OUT OF RANGE");
+		return fail_reset(6, "NAND STREAM READ FAILED");
 	}
 	sha256_update(&sha, (const uint8_t *)cmdline, hdr.cmdline_len);
 	sha256_final(&sha, digest);
 
-	if (memcmp(digest, hdr.payload_sha256, 32) != 0) {
-		line(6, "SHA-256 MISMATCH! ABORTING", ERR);
-		return 0;
-	}
+	if (memcmp(digest, hdr.payload_sha256, 32) != 0)
+		return fail_reset(6, "SHA-256 MISMATCH! ABORTING");
+
 	/* Clear 16 bytes after zImage so CONFIG_ARM_APPENDED_DTB uses r2 DTB */
 	memset((uint8_t *)ZIMAGE_PHYS + hdr.zimage_len, 0, 16);
 	line(5, "SHA-256 OK", ACC);
+	if (refresh_pages > 0)
+		line(7, "REFRESH DUE: run update-boot-slot", ERR);
 
 	ret = fdt_patch_chosen((uint8_t *)DTB_PHYS, OVERLAY_PHYS,
 			       OVERLAY_PHYS + hdr.overlay_len, cmdline, hdr.cmdline_len);
 	if (ret) {
 		line_hex(6, "DTB PATCH ERR", (u32)(-ret), ERR);
-		return 0;
+		return fail_reset(7, "DTB patch failed");
 	}
 
 	line(6, "Jumping straight to Linux...", ACC);

@@ -57,7 +57,7 @@ static int verify(void)
 	       (unsigned long)h->version, (unsigned long)h->count, (unsigned long)h->total,
 	       h->label, crc == h->hdr_crc32 ? "ok" : "BAD");
 	if (crc != h->hdr_crc32 || h->version != STORE_VERSION || h->count > STORE_MAX_ITEMS ||
-	    h->total > 15u * 1024 * 1024) {
+	    h->total < 4096u || h->total > STORE_MAX_TOTAL) {
 		printf("RESULT: FAIL (header)\n");
 		return 1;
 	}
@@ -68,7 +68,7 @@ static int verify(void)
 		sha256_ctx c;
 		absolute_time_t t0 = get_absolute_time();
 
-		if (it->offset < 4096 || it->offset + it->size > h->total) {
+		if (it->offset < 4096u || it->size > h->total || it->offset > h->total - it->size) {
 			printf("  %-8.24s bad bounds\n", it->name);
 			bad++;
 			continue;

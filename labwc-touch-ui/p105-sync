@@ -17,7 +17,7 @@
 set -eu
 
 HOST="${P105_HOST:-root@10.55.0.2}"
-SSH_OPTS="${P105_SSH_OPTS:--o ConnectTimeout=5}"
+SSH_OPTS="${P105_SSH_OPTS:--o ConnectTimeout=5 -o BatchMode=yes}"
 THEME_BIN="${P105_THEME_BIN:-}"
 RESIZE=1
 WITH_WALLPAPER=1
@@ -48,10 +48,14 @@ detect_theme_bin() {
     THEME_BIN=$(rsh 'if command -v p105-theme >/dev/null 2>&1; then echo p105-theme; elif command -v omarchy-theme >/dev/null 2>&1; then echo omarchy-theme; else echo p105-theme; fi')
 }
 
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 rput() {
     local_file=$1
     remote_file=$2
-    rsh "cat > '$remote_file'" < "$local_file"
+    rsh "cat > $(sh_quote "$remote_file")" < "$local_file"
 }
 
 slugify() {
@@ -84,28 +88,49 @@ prepare_wallpaper() {
     [ "$RESIZE" = 1 ] && need_conv=1
     [ "$ext" = "webp" ] && need_conv=1
 
+    # Pin raster decoder by actual file magic so disguised PostScript/SVG/PDF
+    # files never reach Ghostscript or unsafe ImageMagick delegates.
+    im_fmt=""
+    if command -v file >/dev/null 2>&1; then
+        mime=$(file -b --mime-type "$src" 2>/dev/null || echo "")
+        case "$mime" in
+            image/jpeg) im_fmt="jpeg" ;;
+            image/png)  im_fmt="png" ;;
+            image/webp) im_fmt="webp" ;;
+            *) die "refusing non-raster wallpaper '$src' (detected MIME: ${mime:-unknown})" ;;
+        esac
+    else
+        case "$ext" in
+            jpg|jpeg) im_fmt="jpeg" ;;
+            png)      im_fmt="png" ;;
+            webp)     im_fmt="webp" ;;
+            *) die "unsupported wallpaper extension '.$ext' for '$src'" ;;
+        esac
+    fi
+    im_src="${im_fmt}:${src}"
+
     if [ "$need_conv" = 1 ]; then
         out="${out_base}.jpg"
         if command -v magick >/dev/null 2>&1; then
             if [ "$RESIZE" = 1 ]; then
-                magick "$src" -auto-orient -resize '1024x1024>' -quality 88 "$out" 2>/dev/null && {
+                magick "$im_src" -auto-orient -resize '1024x1024>' -quality 88 "jpeg:$out" 2>/dev/null && {
                     printf '%s\tjpg\n' "$out"
                     return 0
                 }
             else
-                magick "$src" -auto-orient -quality 90 "$out" 2>/dev/null && {
+                magick "$im_src" -auto-orient -quality 90 "jpeg:$out" 2>/dev/null && {
                     printf '%s\tjpg\n' "$out"
                     return 0
                 }
             fi
         elif command -v convert >/dev/null 2>&1; then
             if [ "$RESIZE" = 1 ]; then
-                convert "$src" -auto-orient -resize '1024x1024>' -quality 88 "$out" 2>/dev/null && {
+                convert "$im_src" -auto-orient -resize '1024x1024>' -quality 88 "jpeg:$out" 2>/dev/null && {
                     printf '%s\tjpg\n' "$out"
                     return 0
                 }
             else
-                convert "$src" -auto-orient -quality 90 "$out" 2>/dev/null && {
+                convert "$im_src" -auto-orient -quality 90 "jpeg:$out" 2>/dev/null && {
                     printf '%s\tjpg\n' "$out"
                     return 0
                 }
@@ -152,7 +177,7 @@ install_theme_wallpapers() {
         upload=$(printf '%s' "$prep" | cut -f1)
         ext=$(printf '%s' "$prep" | cut -f2)
         dest="${stem}.${ext}"
-        rsh "$THEME_BIN install-wallpaper '$slug' - '$dest'" < "$upload" >/dev/null
+        rsh "$THEME_BIN install-wallpaper $(sh_quote "$slug") - $(sh_quote "$dest")" < "$upload" >/dev/null
         wcount=$((wcount + 1))
     done
 
@@ -262,7 +287,7 @@ sync_wallpaper() {
     printf 'Syncing wallpaper %s -> %s:%s...\n' "$src" "$HOST" "$remote"
     rsh "mkdir -p /usr/share/backgrounds/cascadia"
     rput "$upload" "$remote"
-    rsh "$THEME_BIN wallpaper '$remote'"
+    rsh "$THEME_BIN wallpaper $(sh_quote "$remote")"
     rm -rf "$tmp_dir"
     trap - EXIT HUP INT TERM
 }

@@ -1,0 +1,17 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+Copyright (C) 1989, 1991 Free Software Foundation, Inc.
+51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+
+Everyone is permitted to copy and distribute verbatim copies
+of this license document, but changing it is not allowed.
+
+This repository (tyz30007/ipad-mini1-linux) contains Linux kernel patches,
+bare-metal bootloader code, Pico firmware, and userspace scripts/daemons
+for the Apple iPad mini 1 (P105AP / S5L8942X), licensed under the GNU
+General Public License, version 2 (GPL-2.0-only), matching upstream
+rzxvx/Project-Cascadia and the Linux kernel.
+
+For the full text of GPL-2.0, see:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt

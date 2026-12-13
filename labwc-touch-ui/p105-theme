@@ -112,7 +112,7 @@ load_toml() {
         printf "B0=%s\nB1=%s\nB2=%s\nB3=%s\nB4=%s\nB5=%s\nB6=%s\nB7=%s\n", b0, b1, b2, b3, b4, b5, b6, b7
     }' "$toml_file") || {
         echo "p105-theme: invalid colors.toml '$toml_file' (needs at least background & foreground)" >&2
-        exit 2
+        return 2
     }
     eval "$parsed"
 }

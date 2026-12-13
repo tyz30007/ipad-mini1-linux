@@ -72,6 +72,11 @@
 
 #define ST_READY		0x40u
 #define ST_GENERAL_ERR		0x10u
+#define PPN_ST_OK		0x40u
+#define PPN_ST_REFRESH		0x42u
+#define PPN_ST_RETIRED		0x45u
+#define PPN_ST_ERASED		0x49u
+#define PPN_READ_RETRIES	3u
 #define FEAT_POWER_STATE	0x0180u
 #define POWER_STATE_ASYNC	2u
 
@@ -426,8 +431,8 @@ int ppn_ro_init(struct ppn_ro_geo *geo)
 	return 0;
 }
 
-int ppn_ro_read_slc_page(const struct ppn_ro_geo *geo, unsigned int bank,
-			 unsigned int block, unsigned int page, void *dst_16k)
+static int ppn_ro_read_slc_page_once(const struct ppn_ro_geo *geo, unsigned int bank,
+				     unsigned int block, unsigned int page, void *dst_16k)
 {
 	unsigned int bus = bank & 1u;
 	unsigned int cau = bank >> 1;
@@ -439,6 +444,7 @@ int ppn_ro_read_slc_page(const struct ppn_ro_geo *geo, unsigned int bank,
 	uint32_t *out = (uint32_t *)dst_16k;
 	uint8_t st = 0;
 	unsigned int u;
+	int rc = PPN_ERR_IO;
 
 	bus_soft_reset(bus);
 	ce_select(bus);
@@ -454,7 +460,15 @@ int ppn_ro_read_slc_page(const struct ppn_ro_geo *geo, unsigned int bank,
 
 	if (op_status(bus, &st))
 		goto err;
-	if (st & ST_GENERAL_ERR)
+	if (st == PPN_ST_ERASED) {
+		rc = PPN_ERR_ERASED;
+		goto err;
+	}
+	if (st == PPN_ST_RETIRED) {
+		rc = PPN_ERR_RETIRED;
+		goto err;
+	}
+	if (st != PPN_ST_OK && st != PPN_ST_REFRESH)
 		goto err;
 
 	if (cmd_only(bus, OP_DATA_OUT))
@@ -469,11 +483,28 @@ int ppn_ro_read_slc_page(const struct ppn_ro_geo *geo, unsigned int bank,
 	cmd_only(bus, OP_END);
 	ce_deselect(bus);
 	bus_soft_reset(bus);
-	return 0;
+	return (st == PPN_ST_REFRESH) ? 1 : 0;
 
 err:
 	wr32(b, F_CONTROL, CONTROL_STOP);
 	ce_deselect(bus);
 	bus_soft_reset(bus);
-	return -1;
+	return rc;
+}
+
+int ppn_ro_read_slc_page(const struct ppn_ro_geo *geo, unsigned int bank,
+			 unsigned int block, unsigned int page, void *dst_16k)
+{
+	unsigned int attempt;
+	int rc = PPN_ERR_IO;
+
+	if (!geo || bank >= 4u || block >= geo->blocks || page >= geo->slc_pages)
+		return PPN_ERR_RANGE;
+
+	for (attempt = 0; attempt < PPN_READ_RETRIES; attempt++) {
+		rc = ppn_ro_read_slc_page_once(geo, bank, block, page, dst_16k);
+		if (rc >= 0 || rc == PPN_ERR_ERASED || rc == PPN_ERR_RETIRED)
+			return rc;
+	}
+	return rc;
 }
