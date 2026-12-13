@@ -13,7 +13,21 @@ Hardening features:
     good eraseblock after payload blocks pass verification) while remaining 100%
     compliant with sequential NAND page programming.
 
-This script ONLY builds image files (does not write NAND).
+Safety checks (refuse before anything is written):
+  - every block chosen for the slot must be in STAGE1_SLOT_BLOCKS, the list
+    compiled into stage1 (stage1 only looks for headers there).
+
+The meta file (--meta-out) says whether the layout keeps the legacy v1 header
+(V1_HDR=1) that the stage1 in older Pico firmware needs; update-boot-slot
+refuses layouts without it unless P105_ALLOW_NO_V1=1.
+
+Subcommand "probe" (used by update-boot-slot after a failed update):
+  pack-boot-slot.py probe --dev /dev/mtd1 [--map-file MAP] [--meta META]
+reads the slot back the way stage1 does (same candidate order, same SHA-256
+checks) and prints shell-sourcable PROBE_RESULT=new|previous|none,
+PROBE_CAND and PROBE_REASON, so the updater can report the real state.
+
+This script never writes NAND.
 """
 import argparse
 import hashlib
@@ -27,8 +41,14 @@ BLK_BYTES = PAGES_PER_BLK * PAGE_SIZE  # 2 MiB
 MAX_SLOT_BLKS = 6
 SLOT_FLAG_INLINE_HDR = 1 << 0
 
-# Default P105AP block-then-bank order matching apple_mtd.c for usage 0xbff0
-DEFAULT_SLOT_BLOCKS = [(0, 1054), (1, 1054), (1, 1055), (3, 1055), (1, 1056), (3, 1056)]
+# (bank, block) list compiled into stage1 (stage1.c default_slot_blocks[]); P105AP
+# block-then-bank order matching apple_mtd.c for usage 0xbff0. stage1 looks for
+# slot headers ONLY in these blocks, so a slot written anywhere else can never
+# boot. Must stay identical to stage1.c (tests/test-update-boot-slot.py checks).
+STAGE1_SLOT_BLOCKS = [(0, 1054), (1, 1054), (1, 1055), (3, 1055), (1, 1056), (3, 1056)]
+DEFAULT_SLOT_BLOCKS = STAGE1_SLOT_BLOCKS
+HDR_FMT = "<8s6I32sI"
+HDR_OFF_DIGEST = 32  # offsetof(struct p105_slot_hdr, payload_sha256)
 
 
 def pad_page(b: bytes) -> bytes:
@@ -214,6 +234,106 @@ def build_v2_header(
     return bytes(hdr), digest
 
 
+def parse_hdr(page: bytes):
+    """Return the header fields if page 0 holds a header stage1's hdr_is_sane() accepts."""
+    if len(page) < 0x100 or page[:8] != b"P105SL01":
+        return None
+    magic, ver, flags, zlen, dlen, olen, clen, sha, nblk = struct.unpack_from(HDR_FMT, page, 0)
+    if ver not in (1, 2) or (ver == 1 and flags != 0) or (ver == 2 and flags & ~SLOT_FLAG_INLINE_HDR):
+        return None
+    if nblk == 0 or nblk > MAX_SLOT_BLKS or zlen == 0 or dlen == 0 or clen >= 2048:
+        return None
+    off = struct.calcsize(HDR_FMT)
+    blocks = [struct.unpack_from("<HH", page, off + 4 * i) for i in range(nblk)]
+    if any(bank >= 4 for bank, _blk in blocks):
+        return None
+    return dict(version=ver, flags=flags, lens=(zlen, dlen, olen), cmdline_len=clen,
+                digest=sha, blocks=blocks, raw=page)
+
+
+def probe_main(argv) -> int:
+    """Emulate stage1's header scan + verification on the real /dev/mtdN contents."""
+    ap = argparse.ArgumentParser(prog="pack-boot-slot.py probe")
+    ap.add_argument("--dev", required=True, help="apple-nand-reserved MTD char device (e.g. /dev/mtd1)")
+    ap.add_argument("--map-file", default="", help="mtd_reserved_map copy (eb bank block bad)")
+    ap.add_argument("--meta", default="", help="meta file of the slot being written (to tell new from previous)")
+    a = ap.parse_args(argv)
+
+    if a.map_file:
+        entries = load_block_map(a.map_file, "")
+    else:
+        entries = [(i, b, k, False) for i, (b, k) in enumerate(STAGE1_SLOT_BLOCKS)]
+    eb_of = {(bank, blk): eb for eb, bank, blk, _bad in entries}
+    new_digests = set()
+    if a.meta:
+        for ln in open(a.meta, encoding="ascii"):
+            k, _, v = ln.strip().partition("=")
+            if k in ("SLOT_DIGEST", "V1_DIGEST") and v:
+                new_digests.add(v.strip("'"))
+
+    dev = open(a.dev, "rb")
+
+    def read_page(bank, blk, page):
+        eb = eb_of.get((bank, blk))
+        if eb is None:
+            return None, "SLOT BLOCK NOT IN MAP"
+        try:
+            dev.seek((eb * PAGES_PER_BLK + page) * PAGE_SIZE)
+            d = dev.read(PAGE_SIZE)
+        except OSError:
+            return None, "NAND READ ERROR"
+        if len(d) != PAGE_SIZE:
+            return None, "SHORT READ"
+        if d == b"\xff" * PAGE_SIZE:
+            return None, "NAND PAGE ERASED (incomplete write)"
+        return d, ""
+
+    found = []
+    for i, (bank, blk) in enumerate(STAGE1_SLOT_BLOCKS):
+        d, _err = read_page(bank, blk, 0)
+        h = parse_hdr(d) if d else None
+        if h:
+            found.append((i, h))
+    order = [c for v in (2, 1) for c in sorted(found, key=lambda c: -c[0]) if c[1]["version"] == v]
+
+    first_fail = ""
+    for i, h in order:
+        sha = hashlib.sha256()
+        if h["version"] == 2:
+            sha.update(h["raw"][:HDR_OFF_DIGEST])
+            sha.update(h["raw"][HDR_OFF_DIGEST + 32:HDR_OFF_DIGEST + 36 + 4 * len(h["blocks"])])
+        pidx = 1 if (h["version"] == 1 or h["flags"] & SLOT_FLAG_INLINE_HDR) else 0
+        why = ""
+        for length in h["lens"]:
+            done = 0
+            while done < length and not why:
+                bidx = pidx // PAGES_PER_BLK
+                if bidx >= len(h["blocks"]):
+                    why = "SLOT BLOCK OUT OF RANGE"
+                    break
+                d, why = read_page(*h["blocks"][bidx], pidx % PAGES_PER_BLK)
+                if d is None:
+                    break
+                chunk = min(PAGE_SIZE, length - done)
+                sha.update(d[:chunk])
+                done += chunk
+                pidx += 1
+            if why:
+                break
+        if not why:
+            sha.update(h["raw"][0x100:0x100 + h["cmdline_len"]])
+            if sha.digest() != h["digest"]:
+                why = "SHA-256 MISMATCH"
+        cand = f"eb{i} v{h['version']}"
+        if not why:
+            which = "new" if h["digest"].hex() in new_digests else "previous"
+            print(f"PROBE_RESULT={which}\nPROBE_CAND='{cand}'\nPROBE_REASON=''")
+            return 0
+        first_fail = first_fail or f"{cand}: {why}"
+    print(f"PROBE_RESULT=none\nPROBE_CAND=''\nPROBE_REASON='{first_fail or 'NO VALID P105SL01 SLOT HEADER'}'")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--zimage", required=True)
@@ -272,6 +392,8 @@ def main():
     want_split = bool(args.payload_out and args.hdr_out)
     inline_pages = 1 + payload_pages
     inline_blks_needed = (inline_pages + PAGES_PER_BLK - 1) // PAGES_PER_BLK
+    v1_hdr = b""
+    v1_digest = ""
     if want_split and len(good_blocks) >= payload_blks_needed + 1:
         mode = "separate"
         if good_blocks[0][0] == 0 and len(good_blocks) >= inline_blks_needed + 1:
@@ -279,6 +401,7 @@ def main():
             payload_blocks = good_blocks[:inline_blks_needed]
             hdr_eb, hdr_bank, hdr_blk = good_blocks[-1]
             v1_hdr = build_v1_header(zimg, dtb, ovl, cmd, payload_blocks)
+            v1_digest = v1_hdr[HDR_OFF_DIGEST:HDR_OFF_DIGEST + 32].hex()
             payload_out_bytes = v1_hdr + payload
         else:
             flags = 0
@@ -286,10 +409,6 @@ def main():
             hdr_eb, hdr_bank, hdr_blk = good_blocks[-1]
             payload_out_bytes = payload
         hdr_bytes, digest = build_v2_header(zimg, dtb, ovl, cmd, payload_blocks, flags)
-        open(args.payload_out, "wb").write(payload_out_bytes)
-        open(args.hdr_out, "wb").write(hdr_bytes)
-        payload_sha = hashlib.sha256(payload_out_bytes).hexdigest()
-        hdr_sha = hashlib.sha256(hdr_bytes).hexdigest()
     else:
         mode = "inline"
         flags = SLOT_FLAG_INLINE_HDR
@@ -302,14 +421,31 @@ def main():
         hdr_eb, hdr_bank, hdr_blk = payload_blocks[0]
         hdr_bytes, digest = build_v2_header(zimg, dtb, ovl, cmd, payload_blocks, flags)
         payload_out_bytes = hdr_bytes + payload
+
+    # stage1 only scans STAGE1_SLOT_BLOCKS: refuse anything else before any output exists.
+    chosen = list(payload_blocks) + [(hdr_eb, hdr_bank, hdr_blk)]
+    foreign = [(eb, bank, blk) for eb, bank, blk in chosen if (bank, blk) not in STAGE1_SLOT_BLOCKS]
+    if foreign:
+        sys.exit(
+            "REFUSING: block(s) "
+            + ", ".join(f"eb{eb}=bank {bank} block {blk}" for eb, bank, blk in foreign)
+            + " are not in the list compiled into stage1 ("
+            + " ".join(f"{b}:{k}" for b, k in STAGE1_SLOT_BLOCKS)
+            + "); stage1 would never find this slot (different unit or block map?)"
+        )
+
+    if mode == "separate":
+        open(args.payload_out, "wb").write(payload_out_bytes)
+        open(args.hdr_out, "wb").write(hdr_bytes)
+    else:
         if args.output:
             open(args.output, "wb").write(payload_out_bytes)
         if args.payload_out:
             open(args.payload_out, "wb").write(payload_out_bytes)
         if args.hdr_out:
             open(args.hdr_out, "wb").write(hdr_bytes)
-        payload_sha = hashlib.sha256(payload_out_bytes).hexdigest()
-        hdr_sha = hashlib.sha256(hdr_bytes).hexdigest()
+    payload_sha = hashlib.sha256(payload_out_bytes).hexdigest()
+    hdr_sha = hashlib.sha256(hdr_bytes).hexdigest()
 
     if args.meta_out:
         eb_list = " ".join(str(eb) for eb, _b, _k in payload_blocks)
@@ -324,14 +460,20 @@ def main():
             mf.write(f"HDR_SHA={hdr_sha}\n")
             mf.write(f"SLOT_DIGEST={digest.hex()}\n")
             mf.write(f"GOOD_BLOCKS={len(good_blocks)}\n")
+            # 1 = eb0 page 0 holds a legacy v1 header (bootable by v1-only stage1)
+            mf.write(f"V1_HDR={1 if v1_hdr else 0}\n")
+            mf.write(f"V1_DIGEST={v1_digest}\n")
 
     total_bytes = len(payload_out_bytes) + (len(hdr_bytes) if mode == "separate" else 0)
     print(
         f"Packed P105SL01 v2 ({mode}, hdr=eb{hdr_eb}[{hdr_bank},{hdr_blk}], "
         f"payload={len(payload_blocks)} blk(s), {total_bytes/1048576:.2f} MiB, "
-        f"good={len(good_blocks)}/{len(all_blocks)}): sha256={digest.hex()[:16]}..."
+        f"good={len(good_blocks)}/{len(all_blocks)}, v1 header: {'yes' if v1_hdr else 'NO'}): "
+        f"sha256={digest.hex()[:16]}..."
     )
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "probe":
+        sys.exit(probe_main(sys.argv[2:]))
     main()

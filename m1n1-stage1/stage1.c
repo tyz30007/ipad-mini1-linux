@@ -6,6 +6,15 @@
  * ARMv7 loader that reads a SHA-256-verified P105SL01 boot bundle straight
  * from the 6 unused 0xbff0 reserved SLC NAND blocks (12 MiB, zero overlap
  * with ubi0:rootfs), patches /chosen in the DTB, and boots Linux directly.
+ *
+ * Header selection: page 0 of every block in default_slot_blocks[] is
+ * scanned. Every sane header is a candidate; v2 headers are tried first
+ * (trailing block first, so a commit-last v2 header wins), then v1 headers.
+ * A candidate that fails (erased/retired page, read error, SHA-256 mismatch,
+ * DTB patch error) is skipped and the next one is tried. Only when every
+ * candidate fails does stage1 stop: it shows the first failure reason plus
+ * DFU instructions and parks (no watchdog reset: a reset lands in stock NAND
+ * iBoot Recovery on this unit and would hide the message).
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -294,11 +303,139 @@ static int hdr_is_sane(const struct p105_slot_hdr *h, const struct ppn_ro_geo *g
 	return 1;
 }
 
-static u32 fail_reset(int row, const char *msg)
+/* Candidate outcome codes (index into reason_txt[]). */
+enum {
+	R_OK = 0,
+	R_ERASED,
+	R_RETIRED,
+	R_RANGE,
+	R_IO,
+	R_SHA,
+	R_DTB,
+	R_HDR,
+	R_NONE_FOUND,
+	R_INIT,
+};
+
+/* Each string must fit one 47-column line (8x8 font, scale 2, 768 px). */
+static const char *const reason_txt[] = {
+	[R_OK]		= "OK",
+	[R_ERASED]	= "NAND PAGE ERASED (incomplete write)",
+	[R_RETIRED]	= "NAND BLOCK RETIRED",
+	[R_RANGE]	= "SLOT BLOCK OUT OF RANGE",
+	[R_IO]		= "NAND STREAM READ FAILED",
+	[R_SHA]		= "SHA-256 MISMATCH",
+	[R_DTB]		= "DTB PATCH FAILED",
+	[R_HDR]		= "HEADER CHANGED ON RE-READ",
+	[R_NONE_FOUND]	= "NO VALID P105SL01 SLOT HEADER",
+	[R_INIT]	= "NAND INIT FAILED",
+};
+
+#define ROW_TRY_LOG	12	/* rows 12..17: one line per tried candidate */
+
+static int ppn_reason(int rc)
 {
-	line(row, msg, ERR);
-	line(row + 1, "Resetting to DFU in 2.5s...", DIM);
+	if (rc == PPN_ERR_ERASED)
+		return R_ERASED;
+	if (rc == PPN_ERR_RETIRED)
+		return R_RETIRED;
+	if (rc == PPN_ERR_RANGE)
+		return R_RANGE;
+	return R_IO;
+}
+
+/*
+ * Fatal: every candidate failed. Show why and how to get to DFU, then return
+ * 0 so start.S parks the CPU (watchdog stays disabled, message stays up).
+ */
+static u32 fail_park(int reason)
+{
+	line(5, "BOOT SLOT UNUSABLE:", ERR);
+	line(6, reason_txt[reason], ERR);
+	line(7, "Hold Power+Home ~8 s, release Power,", FG);
+	line(8, "keep holding Home ~10 s (DFU mode).", FG);
+	line(9, "The Pico then boots the backup loader", FG);
+	line(10, "(fallback UF2), or recover from a PC.", FG);
 	return 0;
+}
+
+/* "ebN vV " prefix for the per-candidate log line. */
+static void try_log(int k, int idx, uint32_t version, int reason)
+{
+	char pfx[8] = "eb? v? ";
+	int row = ROW_TRY_LOG + k;
+
+	pfx[2] = (char)('0' + idx);
+	pfx[5] = (char)('0' + (int)version);
+	line(row, pfx, DIM);
+	draw_string8(8 + 7 * 8 * SCALE, 32 + row * LINE, reason_txt[reason],
+		     reason == R_OK ? ACC : ERR, SCALE);
+}
+
+/*
+ * Load and verify the slot described by the header on page 0 of
+ * default_slot_blocks[idx]. Returns R_OK with zImage/DTB/overlay in place
+ * and /chosen patched, or the reason it failed.
+ */
+static int try_slot(const struct ppn_ro_geo *geo, int idx, uint32_t want_version,
+		    uint8_t *page, struct p105_slot_hdr *h, char *cmdline,
+		    uint32_t *refresh_pages)
+{
+	sha256_ctx sha;
+	uint8_t digest[32];
+	uint32_t page_idx;
+	int ret;
+
+	*refresh_pages = 0;
+	ret = ppn_ro_read_slc_page(geo, default_slot_blocks[idx].bank,
+				   default_slot_blocks[idx].block, 0, page);
+	if (ret < 0)
+		return ppn_reason(ret);
+	if (ret > 0)
+		(*refresh_pages)++;
+	memcpy(h, page, sizeof(*h));
+	if (!hdr_is_sane(h, geo) || h->version != want_version)
+		return R_HDR;
+	memcpy(cmdline, page + 0x100, h->cmdline_len);
+	cmdline[h->cmdline_len] = '\0';
+
+	page_idx = (h->version == 1u || (h->flags & SLOT_FLAG_INLINE_HDR)) ? 1u : 0u;
+
+	sha256_init(&sha);
+	if (h->version == 2u) {
+		/* v2 authenticates header metadata and the physical block list too */
+		sha256_update(&sha, (const uint8_t *)h,
+			      offsetof(struct p105_slot_hdr, payload_sha256));
+		sha256_update(&sha, (const uint8_t *)&h->num_blocks, sizeof(h->num_blocks));
+		sha256_update(&sha, (const uint8_t *)h->blocks,
+			      h->num_blocks * sizeof(h->blocks[0]));
+	}
+
+	ret = read_stream(geo, h->blocks, h->num_blocks, &page_idx,
+			  (uint8_t *)ZIMAGE_PHYS, h->zimage_len, page, &sha,
+			  refresh_pages);
+	if (!ret)
+		ret = read_stream(geo, h->blocks, h->num_blocks, &page_idx,
+				  (uint8_t *)DTB_PHYS, h->dtb_len, page, &sha,
+				  refresh_pages);
+	if (!ret)
+		ret = read_stream(geo, h->blocks, h->num_blocks, &page_idx,
+				  (uint8_t *)OVERLAY_PHYS, h->overlay_len, page, &sha,
+				  refresh_pages);
+	if (ret)
+		return ppn_reason(ret);
+	sha256_update(&sha, (const uint8_t *)cmdline, h->cmdline_len);
+	sha256_final(&sha, digest);
+	if (memcmp(digest, h->payload_sha256, 32) != 0)
+		return R_SHA;
+
+	/* Clear 16 bytes after zImage so CONFIG_ARM_APPENDED_DTB uses r2 DTB */
+	memset((uint8_t *)ZIMAGE_PHYS + h->zimage_len, 0, 16);
+
+	if (fdt_patch_chosen((uint8_t *)DTB_PHYS, OVERLAY_PHYS,
+			     OVERLAY_PHYS + h->overlay_len, cmdline, h->cmdline_len))
+		return R_DTB;
+	return R_OK;
 }
 
 u32 stage1_main(void)
@@ -307,12 +444,11 @@ u32 stage1_main(void)
 	uint8_t *hdr_page = (uint8_t *)SCRATCH_PAGE;
 	struct p105_slot_hdr hdr;
 	char cmdline[2048];
-	sha256_ctx sha;
-	uint8_t digest[32];
-	uint32_t page_idx = 0;
+	uint32_t hdr_version[MAX_SLOT_BLKS];
 	uint32_t refresh_pages = 0;
-	int found = 0;
-	int ret, i;
+	int first_fail = R_OK;
+	int tried = 0;
+	int ret, i, v;
 
 	fb_text_fill(0, 0, FB_TEXT_W, FB_TEXT_H, BG);
 	line(0, "P105 m1n1-stage1 (bare-metal RO)", ACC);
@@ -320,96 +456,51 @@ u32 stage1_main(void)
 	ret = ppn_ro_init(&geo);
 	if (ret) {
 		line_hex(2, "PPN INIT ERR", (u32)(-ret), ERR);
-		return fail_reset(3, "NAND init failed");
+		return fail_park(R_INIT);
 	}
 	line_hex(1, "PPN SLC PGS", geo.slc_pages, FG);
 
-	/*
-	 * Scan page 0 of all candidate 0xbff0 reserved blocks (trailing block
-	 * first so v2 commit-last headers win over any stale v1 block-0 copy).
-	 */
-	for (i = (int)MAX_SLOT_BLKS - 1; i >= 0; i--) {
+	/* Scan page 0 of every candidate 0xbff0 reserved block. */
+	for (i = 0; i < (int)MAX_SLOT_BLKS; i++) {
 		struct p105_slot_hdr cand;
 
+		hdr_version[i] = 0;
 		ret = ppn_ro_read_slc_page(&geo, default_slot_blocks[i].bank,
 					   default_slot_blocks[i].block, 0, hdr_page);
 		if (ret < 0)
 			continue;
 		memcpy(&cand, hdr_page, sizeof(cand));
-		if (!hdr_is_sane(&cand, &geo))
-			continue;
-		if (!found || (cand.version > hdr.version)) {
-			hdr = cand;
-			memcpy(cmdline, hdr_page + 0x100, hdr.cmdline_len);
-			cmdline[hdr.cmdline_len] = '\0';
-			if (ret > 0)
-				refresh_pages++;
-			found = 1;
-			if (hdr.version == 2u)
-				break;
+		if (hdr_is_sane(&cand, &geo))
+			hdr_version[i] = cand.version;
+	}
+
+	/*
+	 * Try every sane header: v2 first (trailing block first, so a
+	 * commit-last v2 header beats stale copies), then v1. Any failure
+	 * moves on to the next candidate.
+	 */
+	for (v = 2; v >= 1; v--) {
+		for (i = (int)MAX_SLOT_BLKS - 1; i >= 0; i--) {
+			if (hdr_version[i] != (uint32_t)v)
+				continue;
+			ret = try_slot(&geo, i, (uint32_t)v, hdr_page, &hdr, cmdline,
+				       &refresh_pages);
+			try_log(tried++, i, (uint32_t)v, ret);
+			if (ret == R_OK)
+				goto boot;
+			if (first_fail == R_OK)
+				first_fail = ret;
 		}
 	}
+	return fail_park(tried ? first_fail : R_NONE_FOUND);
 
-	if (!found) {
-		line(2, "NO VALID P105SL01 SLOT", ERR);
-		return fail_reset(3, "Run update-boot-slot or fallback");
-	}
-
-	page_idx = (hdr.version == 1u || (hdr.flags & SLOT_FLAG_INLINE_HDR)) ? 1u : 0u;
-
+boot:
 	line_hex(2, "ZIMG", hdr.zimage_len, FG);
 	line_hex(3, "DTB ", hdr.dtb_len, FG);
 	line_hex(4, "OVL ", hdr.overlay_len, FG);
-
-	sha256_init(&sha);
-	if (hdr.version == 2u) {
-		/* v2 authenticates header metadata and the physical block list too */
-		sha256_update(&sha, (const uint8_t *)&hdr,
-			      offsetof(struct p105_slot_hdr, payload_sha256));
-		sha256_update(&sha, (const uint8_t *)&hdr.num_blocks, sizeof(hdr.num_blocks));
-		sha256_update(&sha, (const uint8_t *)hdr.blocks,
-			      hdr.num_blocks * sizeof(hdr.blocks[0]));
-	}
-
-	ret = read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
-			  (uint8_t *)ZIMAGE_PHYS, hdr.zimage_len, hdr_page, &sha,
-			  &refresh_pages);
-	if (!ret)
-		ret = read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
-				  (uint8_t *)DTB_PHYS, hdr.dtb_len, hdr_page, &sha,
-				  &refresh_pages);
-	if (!ret)
-		ret = read_stream(&geo, hdr.blocks, hdr.num_blocks, &page_idx,
-				  (uint8_t *)OVERLAY_PHYS, hdr.overlay_len, hdr_page, &sha,
-				  &refresh_pages);
-	if (ret) {
-		if (ret == PPN_ERR_ERASED)
-			return fail_reset(6, "NAND PAGE ERASED (incomplete write)");
-		if (ret == PPN_ERR_RETIRED)
-			return fail_reset(6, "NAND BLOCK RETIRED");
-		if (ret == PPN_ERR_RANGE)
-			return fail_reset(6, "SLOT BLOCK OUT OF RANGE");
-		return fail_reset(6, "NAND STREAM READ FAILED");
-	}
-	sha256_update(&sha, (const uint8_t *)cmdline, hdr.cmdline_len);
-	sha256_final(&sha, digest);
-
-	if (memcmp(digest, hdr.payload_sha256, 32) != 0)
-		return fail_reset(6, "SHA-256 MISMATCH! ABORTING");
-
-	/* Clear 16 bytes after zImage so CONFIG_ARM_APPENDED_DTB uses r2 DTB */
-	memset((uint8_t *)ZIMAGE_PHYS + hdr.zimage_len, 0, 16);
 	line(5, "SHA-256 OK", ACC);
 	if (refresh_pages > 0)
 		line(7, "REFRESH DUE: run update-boot-slot", ERR);
-
-	ret = fdt_patch_chosen((uint8_t *)DTB_PHYS, OVERLAY_PHYS,
-			       OVERLAY_PHYS + hdr.overlay_len, cmdline, hdr.cmdline_len);
-	if (ret) {
-		line_hex(6, "DTB PATCH ERR", (u32)(-ret), ERR);
-		return fail_reset(7, "DTB patch failed");
-	}
-
 	line(6, "Jumping straight to Linux...", ACC);
 	return DTB_PHYS;
 }

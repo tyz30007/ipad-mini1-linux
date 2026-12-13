@@ -39,9 +39,9 @@ _start:
 
 	ldr	sp, =STACK_TOP
 	bl	stage1_main
-	/* Returns DTB physical address in r0 (0 on fatal error -> WDT reset to DFU) */
+	/* Returns DTB physical address in r0 (0 on fatal error -> park with message) */
 	cmp	r0, #0
-	beq	.Lreset
+	beq	.Lfatal
 	b	stage1_jump
 
 stage1_jump:
@@ -70,23 +70,14 @@ stage1_jump:
 	ldr	r3, =KERNEL_ENTRY
 	bx	r3
 
-.Lreset:
+.Lfatal:
 	/*
-	 * Fatal boot-slot error: keep message visible ~2.5 s, then arm the
-	 * S5L8942X hardware watchdog (24 MHz refclk, RESET_EN = bit 2) so
-	 * the SoC resets cleanly into DFU for Pico automatic fallback or PC
-	 * recovery instead of parking forever.
+	 * Fatal boot-slot error: stage1_main() has drawn the reason and the DFU
+	 * instructions. Park with the watchdog left DISABLED (it was disabled at
+	 * entry): on this unit any SoC reset comes up in stock NAND iBoot
+	 * Recovery, not DFU, so a reset would only hide the message. The owner
+	 * does the DFU button combo; the Pico then boots the fallback loader.
 	 */
-	ldr	r0, =WDT_BASE
-	ldr	r1, [r0, #0x00]		/* WDT_CUR_TIME */
-	ldr	r2, =60000000		/* 2.5 s @ 24 MHz */
-	add	r1, r1, r2
-	str	r1, [r0, #0x04]		/* WDT_BITE_TIME */
-	dsb
-	mov	r1, #4			/* WDT_CTRL_RESET_EN */
-	str	r1, [r0, #0x0c]		/* WDT_CTRL */
-	dsb
-	ldr	r1, [r0, #0x0c]		/* readback barrier */
 .Lpark:
 	wfi
 	b	.Lpark

@@ -3,8 +3,12 @@
 Build p105_unified_m1n1.uf2 (Slot 0 checkm8 + Slot 1 p105_uploader + P105BOOT store
 with 8.5 KiB bare-metal p105-stage1.bin instead of 4.95 MiB slim-Linux kexec bundle).
 Leaves existing p105_unified_all.uf2 untouched as rollback.
+
+Refuses to write a store or UF2 that the uploader in p105_uploader_slot1.bin would
+reject: the uploader embeds a "P105LIM1" marker followed by its compiled store size
+limit (u32 LE, = flash size - 1 MiB); a missing marker or a larger store is an error.
 """
-import hashlib, os, struct, zlib
+import hashlib, os, struct, sys, zlib
 from pathlib import Path
 
 HOME = Path.home() / "ipad-mini1"
@@ -20,8 +24,29 @@ STORE_ADDR = 0x10100000
 FAMILY_RP2040 = 0xE48BFF56
 HDR_SIZE = 4096
 
+LIMIT_MAGIC = b"P105LIM1"
+
+
 def align4k(n):
     return (n + 4095) // 4096 * 4096
+
+
+def uploader_store_limit(slot1: bytes) -> int:
+    """Store size limit compiled into the uploader (struct p105_limit_marker)."""
+    n = slot1.count(LIMIT_MAGIC)
+    if n != 1:
+        sys.exit(f"REFUSING: p105_uploader_slot1.bin has {n} '{LIMIT_MAGIC.decode()}' markers (want 1): "
+                 "rebuild the uploader from the current p105_uploader.c; no UF2 written")
+    off = slot1.index(LIMIT_MAGIC)
+    return struct.unpack_from("<I", slot1, off + len(LIMIT_MAGIC))[0]
+
+
+def check_store_fits(store: bytes, limit: int, name: str):
+    if not 4096 <= len(store) <= limit:
+        sys.exit(f"REFUSING: {name} is {len(store)} bytes but the uploader in p105_uploader_slot1.bin "
+                 f"accepts only 4096..{limit} bytes (PICO_FLASH_SIZE_BYTES too small?); "
+                 f"{name} and its UF2 NOT written (any old copy in {OUT} is stale)")
+    print(f"  {name}: {len(store)} bytes <= uploader limit {limit} (0x{limit:x}) OK")
 
 def build_store(with_fallback=False):
     items = [
@@ -105,7 +130,10 @@ def simulate_uf2(uf2_path: Path, expected, flash_mib=2):
 def main():
     slot0 = (OUT / "8942_chained.bin").read_bytes()
     slot1 = (OUT / "p105_uploader_slot1.bin").read_bytes()
+    limit = uploader_store_limit(slot1)
+    print(f"uploader store limit (P105LIM1 marker): {limit} bytes ({limit / 1048576:.2f} MiB)")
     store = build_store(with_fallback=False)
+    check_store_fits(store, limit, "store_m1n1.bin")
     (OUT / "store_m1n1.bin").write_bytes(store)
     out_uf2 = OUT / "p105_unified_m1n1.uf2"
     combine_uf2([(slot0, FLASH_BASE), (slot1, SLOT1_ADDR), (store, STORE_ADDR)], out_uf2)
@@ -117,6 +145,7 @@ def main():
 
     if SLIM_BUNDLE.is_file() and SLIM_LOADER.is_file():
         fb_store = build_store(with_fallback=True)
+        check_store_fits(fb_store, limit, "store_m1n1_fallback.bin")
         (OUT / "store_m1n1_fallback.bin").write_bytes(fb_store)
         fb_uf2 = OUT / "p105_unified_m1n1_fallback.uf2"
         combine_uf2([(slot0, FLASH_BASE), (slot1, SLOT1_ADDR), (fb_store, STORE_ADDR)], fb_uf2)

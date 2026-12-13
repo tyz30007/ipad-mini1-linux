@@ -1,9 +1,17 @@
 cmake_minimum_required(VERSION 3.13)
 set(PICO_BOARD pico)
+# The owner's Pico has 16 MiB of flash (11.4 MiB store test PASS on hardware,
+# 2026-12-04). boards/pico.h assumes 2 MiB, which capped the boot store at
+# 1 MiB (store.h: STORE_MAX_TOTAL = flash size - 1 MiB) and made the 5.1 MiB
+# fallback store unbootable. Set the real size for the linker flash region and,
+# because the board header only defines it #ifndef, as a compile definition for
+# every target below (p105_uploader.c static-asserts the resulting cap).
+set(PICO_FLASH_SIZE_BYTES 16777216)
 include(pico-sdk/pico_sdk_init.cmake)
 project(p105_pico_boot C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 pico_sdk_init()
+add_compile_definitions(PICO_FLASH_SIZE_BYTES=16777216)
 
 add_executable(store_test store_test.c sha256.c)
 target_compile_options(store_test PRIVATE -Wall -Wextra -Wno-unused-parameter)

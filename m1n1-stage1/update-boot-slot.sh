@@ -3,6 +3,23 @@
 # reserved SLC NAND blocks (/dev/mtd1, 12 MiB, zero overlap with ubi0:rootfs),
 # writing the P105SL01 v2 header LAST (in its own trailing eraseblock when a
 # spare good block is available) after bit-exact SHA-256 readback verification.
+#
+# Tools (as on the iPad): BusyBox 1.37 ash/dd/sha256sum/awk/flock, BusyBox
+# nandwrite (only [-np] [-s ADDR]) and mtd-utils flash_erase.
+# tests/test-update-boot-slot.py runs this script unmodified against strict
+# mocks of both, with fault injection, and boots the result in a host build
+# of stage1.
+#
+# Refuses BEFORE erasing anything when:
+#   - pack-boot-slot.py picks a block stage1 does not scan (other unit/map);
+#   - the layout has no legacy v1 header at eb0 (with a ~9.4 MiB slot, any
+#     bad block among the six forces the v2-only inline layout). The stage1
+#     in Pico firmware older than 2026-12-13 reads only v1 headers. After
+#     reflashing the Pico, allow it with P105_ALLOW_NO_V1=1.
+#
+# Exit status: 0 = new slot written and verified bit-exact; 1 = failed or
+# refused (the last lines say what stage1 will boot now); 129/130/143 =
+# stopped by SIGHUP/SIGINT/SIGTERM (same report).
 set -eu
 
 PACK=/usr/local/bin/pack-boot-slot.py
@@ -28,11 +45,69 @@ fi
 
 WORK=$(mktemp -d /tmp/p105-slot.XXXXXX)
 ATTACHED_BY_US=0
-ERASED_ANY=0
+TOUCHED_NAND=0      # 1 once an erase or write was started
+ERASED_ANY=0        # 1 once an erase SUCCEEDED
 SLOT_VERIFIED=0
+CLEANED_UP=0
+MTD_DEV=""
+MAP_ARG=""
 
+# Tell the owner what stage1 will boot now, from what is really on NAND.
+report_state() {
+    if [ "$TOUCHED_NAND" != 1 ]; then
+        echo "Boot slot update did not finish, but no NAND block was erased or written:" >&2
+        echo "the previous boot slot is unchanged." >&2
+        return 0
+    fi
+    PROBE_RESULT=unknown
+    PROBE_CAND=""
+    PROBE_REASON="could not read the slot back"
+    # shellcheck disable=SC2086
+    if python3 "$PACK" probe --dev "$MTD_DEV" $MAP_ARG --meta "$WORK/meta.sh" \
+            > "$WORK/probe.sh" 2>/dev/null; then
+        # shellcheck source=/dev/null
+        . "$WORK/probe.sh"
+    fi
+    case "$PROBE_RESULT" in
+    new)
+        echo "WARNING: boot slot update did not finish cleanly (see above), but reading NAND" >&2
+        echo "back shows stage1 will boot the NEW kernel from the $PROBE_CAND header." >&2
+        echo "Re-run update-boot-slot to complete it (v2 header, auth)." >&2
+        ;;
+    previous)
+        echo "Boot slot update FAILED: the new kernel was NOT committed. Reading NAND back" >&2
+        echo "shows stage1 will still boot the PREVIOUS kernel from the $PROBE_CAND header." >&2
+        echo "Re-run update-boot-slot." >&2
+        ;;
+    *)
+        if [ "$ERASED_ANY" != 1 ] && [ "$PROBE_RESULT" = unknown ]; then
+            echo "Boot slot update FAILED; no erase succeeded, so the previous slot is most" >&2
+            echo "likely unchanged (could not read it back to confirm)." >&2
+            return 0
+        fi
+        echo "" >&2
+        echo "========================================================================" >&2
+        echo "CRITICAL: Boot slot update FAILED after modifying NAND." >&2
+        echo "PC-less stage-1 boot is currently UNBOOTABLE ($PROBE_REASON)." >&2
+        echo "Re-run update-boot-slot before rebooting. If the iPad reboots first," >&2
+        echo "stage1 stops with 'BOOT SLOT UNUSABLE': do the DFU button combo and the" >&2
+        echo "Pico fallback UF2 boots slim-kexec (or recover from a PC)." >&2
+        echo "========================================================================" >&2
+        ;;
+    esac
+}
+
+# Runs once, on EXIT only. Signals just set the exit status (trap below), so
+# a killed run exits non-zero and the report is printed exactly once.
 cleanup() {
     rc=$?
+    set +e
+    trap '' HUP INT TERM
+    [ "$CLEANED_UP" = 1 ] && exit "$rc"
+    CLEANED_UP=1
+    if [ "$SLOT_VERIFIED" != 1 ] && [ "$rc" != 0 ]; then
+        report_state
+    fi
     rm -rf "$WORK"
     if [ "$ATTACHED_BY_US" = 1 ] && [ -w "$SYS_FTL/mtd_reserved" ]; then
         if ! echo 0 > "$SYS_FTL/mtd_reserved" 2>/dev/null; then
@@ -41,18 +116,12 @@ cleanup() {
                 echo "WARNING: failed to detach mtd_reserved=0 (device still busy?)" >&2
         fi
     fi
-    if [ "$SLOT_VERIFIED" != 1 ] && [ "$ERASED_ANY" = 1 ]; then
-        echo "" >&2
-        echo "========================================================================" >&2
-        echo "CRITICAL: Boot slot update FAILED after erasing NAND!" >&2
-        echo "PC-less stage-1 boot is currently UNBOOTABLE." >&2
-        echo "Re-run update-boot-slot before rebooting (or rely on Pico slim-kexec" >&2
-        echo "fallback / PC recovery)." >&2
-        echo "========================================================================" >&2
-    fi
     exit "$rc"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Attach the 0xbff0 reserved SLC blocks as apple-nand-reserved (never touches mtd0).
 if [ "$(cat "$SYS_FTL/mtd_reserved")" != "1" ]; then
@@ -80,7 +149,6 @@ MTD_ESZ=$(cat "$MTD_SYS/erasesize")
     exit 1
 }
 
-MAP_ARG=""
 if [ -r "$SYS_FTL/mtd_reserved_map" ] && [ -s "$SYS_FTL/mtd_reserved_map" ]; then
     cp "$SYS_FTL/mtd_reserved_map" "$WORK/mtd_reserved_map"
     MAP_ARG="--map-file $WORK/mtd_reserved_map"
@@ -93,7 +161,8 @@ else
     fi
 fi
 
-# Pack & validate /boot BEFORE erasing any NAND block.
+# Pack & validate /boot BEFORE erasing any NAND block. pack refuses blocks that
+# stage1 does not scan.
 # shellcheck disable=SC2086
 python3 "$PACK" \
     --zimage /boot/zImage \
@@ -108,13 +177,26 @@ python3 "$PACK" \
 # shellcheck source=/dev/null
 . "$WORK/meta.sh"
 
+if [ "${V1_HDR:-0}" != 1 ] && [ "${P105_ALLOW_NO_V1:-0}" != 1 ]; then
+    echo "ERROR: refusing to write: this layout (mode=$MODE, $GOOD_BLOCKS good blocks) has no" >&2
+    echo "legacy v1 header at eb0. The stage1 inside Pico firmware older than 2026-12-13" >&2
+    echo "reads ONLY v1 headers, so that Pico could not boot this slot. Reflash the Pico" >&2
+    echo "with the new p105_unified_m1n1*.uf2 first, then re-run with P105_ALLOW_NO_V1=1." >&2
+    exit 1
+fi
+
+erase_eb() {
+    TOUCHED_NAND=1
+    flash_erase -q "$MTD_DEV" $(($1 * ERASESIZE)) 1 || return 1
+    ERASED_ANY=1
+}
+
 write_and_verify_once() {
     if [ "$MODE" = "separate" ]; then
         # Erase header block first so an interrupted write never leaves a stale v2 header.
-        ERASED_ANY=1
-        flash_erase -q "$MTD_DEV" $((HDR_EB * ERASESIZE)) 1 || return 1
+        erase_eb "$HDR_EB" || return 1
         for eb in $PAYLOAD_EBS; do
-            flash_erase -q "$MTD_DEV" $((eb * ERASESIZE)) 1 || return 1
+            erase_eb "$eb" || return 1
         done
 
         # Write payload blocks strictly sequentially (page 0 upward within each block).
@@ -156,9 +238,8 @@ write_and_verify_once() {
         fi
     else
         # Degraded inline mode (5 good blocks): write combined image sequentially across good EBs.
-        ERASED_ANY=1
         for eb in $PAYLOAD_EBS; do
-            flash_erase -q "$MTD_DEV" $((eb * ERASESIZE)) 1 || return 1
+            erase_eb "$eb" || return 1
         done
         idx=0
         rem=$PAYLOAD_BYTES
@@ -189,7 +270,7 @@ write_and_verify_once() {
     return 0
 }
 
-echo "Updating $MTD_DEV (mode=$MODE, hdr=eb$HDR_EB, payload EBs=[$PAYLOAD_EBS], $PAYLOAD_BYTES bytes)..."
+echo "Updating $MTD_DEV (mode=$MODE, hdr=eb$HDR_EB, payload EBs=[$PAYLOAD_EBS], v1 header=${V1_HDR:-?}, $PAYLOAD_BYTES bytes)..."
 if ! write_and_verify_once; then
     echo "WARNING: first write/verify attempt failed; retrying once..." >&2
     if ! write_and_verify_once; then

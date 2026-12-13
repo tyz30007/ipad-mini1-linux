@@ -4,20 +4,41 @@
  * Reads the verified P105BOOT store at flash +1 MiB (store.h / pico-store.py):
  *   ibss   -> iBSS.patched
  *   ibec   -> iBEC.patched.autogo.dfu
- *   bundle -> staging-bundle.bin  (slim kexec loader)
- *   loader -> staging-loader.bin
+ *   bundle / loader       -> primary loader (bare-metal m1n1-stage1)
+ *   fb_bundle / fb_loader -> optional fallback loader (slim-kexec; fallback UF2 only)
  *
  * Executes the exact appleusb.py / flash.sh sequence over RP2040 Full-Speed USB Host:
  *   1. DFU (0x1227) with PWND in serial   -> boot_pwned(ibss) -> waits for iBSS re-enum
  *   2. DFU (0x1227) without SRTG (iBSS)   -> send_dfu(ibec) + UFD/CRC + USB bus reset
- *   3. Recovery (0x1280..0x1283) (iBEC)   -> send_recovery(bundle), pause 1 s, send_recovery(loader)
+ *   3. Recovery (0x1280..0x1283) within 60 s of step 2 (= our iBEC)
+ *                                         -> send_recovery(bundle), pause 1 s, send_recovery(loader)
+ *
+ * Boot flow (this is Slot 1; Slot 0 = 8942_chained pwns stock DFU, then jumps here):
+ *   - After step 3 the boot is PENDING. A non-Apple USB device (the Linux gadget,
+ *     e.g. 0525:a4aa) = Linux is up: OK. No gadget within 90 s, or the iPad comes
+ *     back as stock NAND iBoot Recovery: FAILED.
+ *   - A Recovery device WITHOUT a recent iBEC upload is stock NAND iBoot (any SoC
+ *     reset lands there on this unit): never upload into it.
+ *   - Stock DFU (SRTG, no PWND) can only be handled by Slot 0, so Slot 1 always
+ *     watchdog-reboots into Slot 0 (which re-pwns). If the primary boot of this
+ *     run is PENDING or FAILED and the store has fb_bundle/fb_loader, it first
+ *     plants FALLBACK_MAGIC: the next Slot 1 run sends the fallback loader.
+ *     A fallback run never plants it, so: primary fails -> owner does the DFU
+ *     combo -> fallback; fallback fails -> next DFU combo -> primary. Every hop
+ *     needs a DFU combo; there is no automatic loop.
+ *   - Loop guard: after 5 Slot 1 -> Slot 0 hops in a row that never reach a
+ *     Recovery upload (e.g. checkm8 keeps failing), stop rebooting and show the
+ *     Pico error pattern. Replug the Pico to clear it.
  *
  * Diagnostics: UART0 (GP0 TX / GP1 RX @ 115200 8N1) + onboard LED (GP25):
- *   slow blink (500 ms)   = waiting for iPad on USB
- *   fast blink (80 ms)    = actively uploading
- *   double flash + pause  = stock un-pwned DFU detected (needs pwned DFU first)
- *   triple flash + pause  = flash store invalid / transfer error
- *   solid ON              = upload complete (Linux booting)
+ *   toggles every 500 ms     = waiting for the iPad
+ *   fast flicker             = actively uploading
+ *   solid ON                 = loader uploaded (Linux booting or up)
+ *   4 quick flashes + pause  = boot FAILED: do the DFU button combo (Power+Home
+ *                              ~8 s, release Power, keep Home ~10 s); with the
+ *                              fallback UF2 the backup loader is sent next
+ *   3 flashes + pause        = Pico-side error: store invalid, USB transfer error,
+ *                              or loop guard tripped (replug the Pico)
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -37,6 +58,29 @@
 #include "store.h"
 
 #define LED_PIN           25
+
+/*
+ * C1: store size limit compiled into this image. boards/pico.h says 2 MiB of
+ * flash, which once capped the store at 1 MiB and made the 5.1 MiB fallback
+ * store unbootable; CMakeLists.txt now builds with PICO_FLASH_SIZE_BYTES=16 MiB.
+ * build-pico-uf2.py finds this marker in p105_uploader_slot1.bin and refuses
+ * any UF2 whose store is larger than store_max_total. load_and_verify_store()
+ * reads the same value, so the builder and the firmware cannot disagree.
+ */
+_Static_assert(STORE_MAX_TOTAL >= 12u * 1024u * 1024u,
+	       "store cap below 12 MiB: build with PICO_FLASH_SIZE_BYTES=16777216");
+struct p105_limit_marker {
+	char magic[8] __attribute__((nonstring));	/* "P105LIM1", no NUL */
+	uint32_t store_max_total;	/* little-endian */
+};
+__attribute__((used, aligned(4)))
+static const struct p105_limit_marker p105_limit = { "P105LIM1", STORE_MAX_TOTAL };
+
+static uint32_t store_cap(void)
+{
+	/* volatile: keeps the marker in the image (--gc-sections) and uses its value */
+	return *(const volatile uint32_t *)&p105_limit.store_max_total;
+}
 
 #define APPLE_VID         0x05ACu
 #define PID_DFU           0x1227u
@@ -80,16 +124,6 @@ struct boot_images {
 	const uint8_t *fb_loader; uint32_t fb_loader_len;
 };
 static struct boot_images g_img;
-
-/*
- * RP2040 watchdog_hw->scratch[0..1] are untouched by the bootrom and by
- * Slot 0 (8942.uf2 only writes scratch[4]). If the iPad WDT-resets back
- * into stock SecureROM DFU within FALLBACK_WINDOW_US after a primary
- * stage-1 upload, Slot 1 plants this token and WDT-reboots into Slot 0 so
- * checkm8 re-pwns the iPad and Slot 1 uploads the slim-kexec fallback.
- */
-#define FALLBACK_MAGIC		0x50313035u
-#define FALLBACK_WINDOW_US	(30LL * 1000000LL)
 
 /* Attached device state updated by TinyUSB callbacks. */
 static volatile bool g_mounted = false;
@@ -171,7 +205,8 @@ static bool load_and_verify_store(void)
 	const struct store_header *h = (const void *)STORE_XIP_BASE;
 	struct store_header copy;
 
-	printf("[store] checking P105BOOT at 0x%08x\n", (unsigned)STORE_XIP_BASE);
+	printf("[store] checking P105BOOT at 0x%08x (limit %.8s %lu bytes)\n",
+	       (unsigned)STORE_XIP_BASE, p105_limit.magic, (unsigned long)store_cap());
 	if (memcmp(h->magic, STORE_MAGIC, 8) != 0) {
 		printf("[store] FAIL: bad magic\n");
 		return false;
@@ -180,7 +215,7 @@ static bool load_and_verify_store(void)
 	copy.hdr_crc32 = 0;
 	if (crc32_zlib((const uint8_t *)&copy, sizeof(copy)) != h->hdr_crc32 ||
 	    h->version != STORE_VERSION || h->count > STORE_MAX_ITEMS ||
-	    h->total < 4096u || h->total > STORE_MAX_TOTAL) {
+	    h->total < 4096u || h->total > store_cap()) {
 		printf("[store] FAIL: bad header\n");
 		return false;
 	}
@@ -608,6 +643,67 @@ static bool stage_recovery_boot(uint8_t daddr, uint16_t pid, bool use_fallback)
 	return true;
 }
 
+/* ======================================================================
+ * Boot flow state machine and main loop. Everything from here to the end of
+ * the file is compiled verbatim into the host simulator (uplsim), so it only
+ * touches hardware through watchdog_hw->scratch[], gpio_*, the stage_*()
+ * helpers and the pico time API.
+ * ====================================================================== */
+
+/*
+ * RP2040 watchdog scratch registers carry state across the Slot 1 -> Slot 0
+ * -> Slot 1 hop. Slot 0 (8942_chained) only writes watchdog LOAD (+0x04),
+ * scratch[4] (+0x1c) and TICK (+0x2c); the bootrom and watchdog_reboot(0, 0, x)
+ * leave scratch[0..3] alone. A power cycle clears them.
+ *   scratch[0..1] = FALLBACK_MAGIC, ~FALLBACK_MAGIC: next run sends fb_bundle/fb_loader
+ *   scratch[2]    = Slot 1 -> Slot 0 hops since the last Recovery upload
+ *   scratch[3]    = HOP_MAGIC (scratch[2] is valid)
+ */
+#define FALLBACK_MAGIC		0x50313035u
+#define HOP_MAGIC		0x484f5031u
+#define HOP_LIMIT		5u
+#define IBEC_RECENT_US		(60LL * 1000000LL)	/* our iBEC enumerates well within this */
+#define BOOT_PENDING_US		(90LL * 1000000LL)	/* no Linux gadget by then = boot failed */
+
+enum boot_state { BOOT_IDLE, BOOT_PENDING, BOOT_OK, BOOT_FAILED };
+enum led_mode { LED_WAITING, LED_SOLID, LED_BOOT_FAILED, LED_PICO_ERROR };
+
+/* n flashes of 120 ms on / 120 ms off, then a pause; repeats. */
+static bool led_flash_phase(uint32_t ms, uint32_t n)
+{
+	uint32_t period = n * 240u + 760u;
+	uint32_t ph = ms % period;
+
+	return ph < n * 240u && (ph % 240u) < 120u;
+}
+
+static void led_update(enum led_mode m)
+{
+	uint32_t ms = to_ms_since_boot(get_absolute_time());
+	bool on;
+
+	switch (m) {
+	case LED_SOLID:
+		on = true;
+		break;
+	case LED_BOOT_FAILED:
+		on = led_flash_phase(ms, 4);
+		break;
+	case LED_PICO_ERROR:
+		on = led_flash_phase(ms, 3);
+		break;
+	default:
+		on = ((ms / 500u) & 1u) != 0;
+		break;
+	}
+	gpio_put(LED_PIN, on);
+}
+
+static bool time_within(absolute_time_t since, int64_t us)
+{
+	return !is_nil_time(since) && absolute_time_diff_us(since, get_absolute_time()) <= us;
+}
+
 int main(void)
 {
 	/* Disable any watchdog left armed by Slot 0 (8942 enables a 10 s watchdog). */
@@ -620,6 +716,9 @@ int main(void)
 	}
 	watchdog_hw->scratch[0] = 0;
 	watchdog_hw->scratch[1] = 0;
+	uint32_t hops = (watchdog_hw->scratch[3] == HOP_MAGIC) ? watchdog_hw->scratch[2] : 0u;
+	if (hops > HOP_LIMIT)
+		hops = HOP_LIMIT;
 
 	gpio_init(LED_PIN);
 	gpio_set_dir(LED_PIN, GPIO_OUT);
@@ -627,8 +726,8 @@ int main(void)
 
 	stdio_uart_init();
 	printf("\n== p105_uploader (RP2040 USB Host) built " __DATE__ " " __TIME__ "\n");
-	if (use_fallback)
-		printf("[fallback] activated from Slot 0 handback\n");
+	printf("[boot] Slot 1 start: %s loader, %lu Slot 0 hop(s) without a Recovery upload\n",
+	       use_fallback ? "FALLBACK" : "primary", (unsigned long)hops);
 
 	if (!load_and_verify_store()) {
 		for (;;)
@@ -642,27 +741,33 @@ int main(void)
 	tusb_init();
 	printf("[usb] host started, waiting for iPad...\n");
 
-	bool booted = false;
-	absolute_time_t primary_boot_time = nil_time;
+	enum boot_state state = BOOT_IDLE;
+	absolute_time_t pending_since = nil_time;
+	absolute_time_t ibec_sent_at = nil_time;
+	bool pico_error = false;	/* USB transfer error, until the next good step */
+	bool hop_blocked = false;	/* loop guard tripped, until a power cycle */
 	uint8_t handled_daddr = 0;
 
 	for (;;) {
 		tuh_task();
 
+		if (state == BOOT_PENDING && !time_within(pending_since, BOOT_PENDING_US)) {
+			printf("[boot] no Linux USB gadget within 90 s of the upload: boot FAILED"
+			       " (do the DFU button combo)\n");
+			state = BOOT_FAILED;
+		}
+		led_update((hop_blocked || pico_error) ? LED_PICO_ERROR :
+			   state == BOOT_FAILED ? LED_BOOT_FAILED :
+			   (state == BOOT_PENDING || state == BOOT_OK) ? LED_SOLID : LED_WAITING);
+
 		if (!g_mounted) {
 			handled_daddr = 0;
-			if (booted) {
-				gpio_put(LED_PIN, 1);
-				pump_ms(200);
-			} else {
-				gpio_xor_mask(1u << LED_PIN);
-				pump_ms(500);
-			}
+			pump_ms(20);
 			continue;
 		}
 
 		if (g_daddr == handled_daddr) {
-			pump_ms(100);
+			pump_ms(20);
 			continue;
 		}
 
@@ -670,7 +775,11 @@ int main(void)
 		uint16_t vid = g_vid;
 		uint16_t pid = g_pid;
 		if (vid != APPLE_VID) {
-			printf("[usb] ignoring non-Apple device %04x:%04x\n", vid, pid);
+			printf("[usb] non-Apple device %04x:%04x = Linux USB gadget\n", vid, pid);
+			if (state == BOOT_PENDING || state == BOOT_FAILED) {
+				printf("[boot] OK: Linux is up\n");
+				state = BOOT_OK;
+			}
 			handled_daddr = daddr;
 			continue;
 		}
@@ -680,46 +789,69 @@ int main(void)
 			printf("[dfu] serial: %s\n", serial_ascii);
 
 			if (strstr(serial_ascii, "PWND:") != NULL) {
+				pico_error = false;
 				if (!stage_boot_pwned_ibss(daddr)) {
-					led_blink_pattern(3, 120, 120, 700);
+					pico_error = true;
 					handled_daddr = daddr;
 				}
 			} else if (strstr(serial_ascii, "SRTG:") != NULL) {
-				/*
-				 * Stock SecureROM DFU without PWND. If this arrived shortly
-				 * after primary stage-1 boot and a fallback slim-kexec image
-				 * is stored, plant the scratch token and reboot the RP2040
-				 * into Slot 0 (8942_chained) to re-pwn automatically.
-				 */
-				if (booted && !use_fallback && g_img.fb_bundle && g_img.fb_loader &&
-				    !is_nil_time(primary_boot_time) &&
-				    absolute_time_diff_us(primary_boot_time, get_absolute_time()) <= FALLBACK_WINDOW_US) {
-					printf("[fallback] iPad returned to DFU within 30s; rebooting into Slot 0 for slim-kexec\n");
+				/* Stock SecureROM DFU: only Slot 0 (checkm8) can handle it. */
+				if (hops >= HOP_LIMIT) {
+					if (!hop_blocked)
+						printf("[loop] %lu Slot 0 hops in a row never reached Recovery:"
+						       " not rebooting again (replug the Pico)\n",
+						       (unsigned long)hops);
+					hop_blocked = true;
+					handled_daddr = daddr;
+					continue;
+				}
+				bool token = !use_fallback &&
+					     (state == BOOT_PENDING || state == BOOT_FAILED) &&
+					     g_img.fb_bundle && g_img.fb_loader;
+				printf("[dfu] stock DFU: rebooting into Slot 0 to re-pwn (%s)\n",
+				       token ? "primary boot failed -> FALLBACK loader next" :
+				       use_fallback ? "fallback was used -> primary loader next" :
+				       "primary loader");
+				watchdog_hw->scratch[2] = hops + 1u;
+				watchdog_hw->scratch[3] = HOP_MAGIC;
+				if (token) {
 					watchdog_hw->scratch[0] = FALLBACK_MAGIC;
 					watchdog_hw->scratch[1] = ~FALLBACK_MAGIC;
-					watchdog_reboot(0, 0, 1);
-					for (;;)
-						tight_loop_contents();
 				}
-				printf("[dfu] stock DFU (SRTG present, no PWND) -- waiting for pwned DFU\n");
-				led_blink_pattern(2, 120, 120, 700);
+				watchdog_reboot(0, 0, 1);
+				for (;;)
+					tight_loop_contents();
 			} else {
 				/* iBSS DFU (no SRTG, no PWND) -> upload iBEC. */
+				ibec_sent_at = get_absolute_time();
+				pico_error = false;
 				if (!stage_send_dfu_ibec(daddr)) {
-					led_blink_pattern(3, 120, 120, 700);
+					pico_error = true;
 					handled_daddr = daddr;
 				}
 			}
 		} else if (pid >= PID_RECOVERY_MIN && pid <= PID_RECOVERY_MAX) {
+			handled_daddr = daddr;
+			if (!time_within(ibec_sent_at, IBEC_RECENT_US)) {
+				printf("[rec] Recovery 0x%04x without a recent iBEC upload = stock NAND iBoot:"
+				       " not uploading\n", pid);
+				if (state == BOOT_PENDING) {
+					printf("[boot] iPad restarted into stock Recovery: boot FAILED"
+					       " (do the DFU button combo)\n");
+					state = BOOT_FAILED;
+				}
+				continue;
+			}
+			ibec_sent_at = nil_time;
 			if (stage_recovery_boot(daddr, pid, use_fallback)) {
-				booted = true;
-				if (!use_fallback)
-					primary_boot_time = get_absolute_time();
-				gpio_put(LED_PIN, 1);
-				handled_daddr = daddr;
+				state = BOOT_PENDING;
+				pending_since = get_absolute_time();
+				pico_error = false;
+				hops = 0;
+				watchdog_hw->scratch[2] = 0;
+				watchdog_hw->scratch[3] = HOP_MAGIC;
 			} else {
-				led_blink_pattern(3, 120, 120, 700);
-				handled_daddr = daddr;
+				pico_error = true;
 			}
 		} else {
 			printf("[usb] Apple device PID 0x%04x (not DFU/Recovery)\n", pid);
