@@ -112,9 +112,9 @@ write_and_verify_once() {
     if [ "$MODE" = "separate" ]; then
         # Erase header block first so an interrupted write never leaves a stale v2 header.
         ERASED_ANY=1
-        flash_erase -q "$MTD_DEV" $((HDR_EB * ERASESIZE)) 1
+        flash_erase -q "$MTD_DEV" $((HDR_EB * ERASESIZE)) 1 || return 1
         for eb in $PAYLOAD_EBS; do
-            flash_erase -q "$MTD_DEV" $((eb * ERASESIZE)) 1
+            flash_erase -q "$MTD_DEV" $((eb * ERASESIZE)) 1 || return 1
         done
 
         # Write payload blocks strictly sequentially (page 0 upward within each block).
@@ -124,8 +124,8 @@ write_and_verify_once() {
             chunk=$ERASESIZE
             [ "$rem" -lt "$chunk" ] && chunk=$rem
             dd if="$WORK/payload.bin" of="$WORK/blk.bin" bs=$PAGESIZE \
-                skip=$((idx * 128)) count=$((chunk / PAGESIZE)) status=none
-            nandwrite -q -p -s $((eb * ERASESIZE)) "$MTD_DEV" "$WORK/blk.bin"
+                skip=$((idx * 128)) count=$((chunk / PAGESIZE)) status=none || return 1
+            nandwrite -p -s $((eb * ERASESIZE)) "$MTD_DEV" "$WORK/blk.bin" >/dev/null || return 1
             idx=$((idx + 1))
             rem=$((rem - chunk))
         done
@@ -137,7 +137,7 @@ write_and_verify_once() {
             chunk=$ERASESIZE
             [ "$rem" -lt "$chunk" ] && chunk=$rem
             dd if="$MTD_DEV" bs=$PAGESIZE skip=$((eb * 128)) count=$((chunk / PAGESIZE)) \
-                status=none >> "$WORK/rb_payload.bin"
+                status=none >> "$WORK/rb_payload.bin" || return 1
             rem=$((rem - chunk))
         done
         GOT_PAYLOAD=$(sha256sum "$WORK/rb_payload.bin" | awk '{print $1}')
@@ -147,8 +147,8 @@ write_and_verify_once() {
         fi
 
         # Payload verified bit-exact -> commit header page LAST in its dedicated trailing block.
-        nandwrite -q -p -s $((HDR_EB * ERASESIZE)) "$MTD_DEV" "$WORK/hdr.bin"
-        dd if="$MTD_DEV" of="$WORK/rb_hdr.bin" bs=$PAGESIZE skip=$((HDR_EB * 128)) count=1 status=none
+        nandwrite -p -s $((HDR_EB * ERASESIZE)) "$MTD_DEV" "$WORK/hdr.bin" >/dev/null || return 1
+        dd if="$MTD_DEV" of="$WORK/rb_hdr.bin" bs=$PAGESIZE skip=$((HDR_EB * 128)) count=1 status=none || return 1
         GOT_HDR=$(sha256sum "$WORK/rb_hdr.bin" | awk '{print $1}')
         if [ "$GOT_HDR" != "$HDR_SHA" ]; then
             echo "ERROR: header readback SHA-256 mismatch (want=$HDR_SHA got=$GOT_HDR)" >&2
@@ -158,7 +158,7 @@ write_and_verify_once() {
         # Degraded inline mode (5 good blocks): write combined image sequentially across good EBs.
         ERASED_ANY=1
         for eb in $PAYLOAD_EBS; do
-            flash_erase -q "$MTD_DEV" $((eb * ERASESIZE)) 1
+            flash_erase -q "$MTD_DEV" $((eb * ERASESIZE)) 1 || return 1
         done
         idx=0
         rem=$PAYLOAD_BYTES
@@ -166,8 +166,8 @@ write_and_verify_once() {
             chunk=$ERASESIZE
             [ "$rem" -lt "$chunk" ] && chunk=$rem
             dd if="$WORK/payload.bin" of="$WORK/blk.bin" bs=$PAGESIZE \
-                skip=$((idx * 128)) count=$((chunk / PAGESIZE)) status=none
-            nandwrite -q -p -s $((eb * ERASESIZE)) "$MTD_DEV" "$WORK/blk.bin"
+                skip=$((idx * 128)) count=$((chunk / PAGESIZE)) status=none || return 1
+            nandwrite -p -s $((eb * ERASESIZE)) "$MTD_DEV" "$WORK/blk.bin" >/dev/null || return 1
             idx=$((idx + 1))
             rem=$((rem - chunk))
         done
@@ -177,7 +177,7 @@ write_and_verify_once() {
             chunk=$ERASESIZE
             [ "$rem" -lt "$chunk" ] && chunk=$rem
             dd if="$MTD_DEV" bs=$PAGESIZE skip=$((eb * 128)) count=$((chunk / PAGESIZE)) \
-                status=none >> "$WORK/rb_payload.bin"
+                status=none >> "$WORK/rb_payload.bin" || return 1
             rem=$((rem - chunk))
         done
         GOT_PAYLOAD=$(sha256sum "$WORK/rb_payload.bin" | awk '{print $1}')
