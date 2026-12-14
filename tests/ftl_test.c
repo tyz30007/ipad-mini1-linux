@@ -1,0 +1,1283 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * tests/ftl_test.c - userspace test harness for cowftl (runs the same C as
+ * the kernel module on top of ftl_sim).
+ *
+ * Every test checks the data model (each sector carries its lba and a
+ * version, so misplaced or stale data is caught), the B-tree invariants, the
+ * exact valid-count accounting, zero NAND-rule violations in the simulator
+ * and zero WARNs (including the DMA buffer checks).
+ *
+ * Crash tests track, per lba, the version durable at the last successful
+ * flush plus every version written after it: after power loss and remount
+ * each sector must hold one of those, never garbage, never an older one.
+ */
+#include <stdarg.h>
+#include <time.h>
+#include "../ftl_core.h"
+#include "../ftl_sim.h"
+
+void ftl_user_seed(u32 seed);
+
+static unsigned long n_checks, n_fail;
+static const char *cur_test;
+
+#define CHECK(c, ...) do {						\
+	n_checks++;							\
+	if (!(c)) {							\
+		n_fail++;						\
+		fprintf(stderr, "FAIL [%s] %s:%d: %s: ", cur_test,	\
+			__FILE__, __LINE__, #c);			\
+		fprintf(stderr, __VA_ARGS__);				\
+		fprintf(stderr, "\n");					\
+		return -1;						\
+	}								\
+} while (0)
+
+/* ---- deterministic test RNG (independent of the FTL's) ------------------- */
+static u64 trng = 88172645463325252ULL;
+
+static u32 rnd(void)
+{
+	trng ^= trng << 13;
+	trng ^= trng >> 7;
+	trng ^= trng << 17;
+	return (u32)(trng >> 16);
+}
+
+static u32 rnd_below(u32 n)
+{
+	return n ? rnd() % n : 0;
+}
+
+/* ---- optional op trace (FTL_TRACE=file): compare runs across architectures --- */
+static FILE *trace;
+
+static int tr_read(void *ctx, u32 page, u32 off, void *buf, u32 len)
+{
+	int ret = ftl_sim_ops.read(ctx, page, off, buf, len);
+
+	fprintf(trace, "R %u %u %u %d %08x\n", page, off, len, ret, crc32_le(0, buf, len));
+	return ret;
+}
+
+static int tr_prog(void *ctx, u32 page, const void *buf)
+{
+	struct ftl_sim *sim = ctx;
+	int ret = ftl_sim_ops.prog(ctx, page, buf);
+
+	fprintf(trace, "P %u %d %08x\n", page, ret, crc32_le(0, buf, sim->page_size));
+	return ret;
+}
+
+static int tr_erase(void *ctx, u32 blk)
+{
+	int ret = ftl_sim_ops.erase(ctx, blk);
+
+	fprintf(trace, "E %u %d\n", blk, ret);
+	return ret;
+}
+
+static int tr_isbad(void *ctx, u32 blk)
+{
+	return ftl_sim_ops.isbad(ctx, blk);
+}
+
+static int tr_markbad(void *ctx, u32 blk)
+{
+	fprintf(trace, "B %u\n", blk);
+	return ftl_sim_ops.markbad(ctx, blk);
+}
+
+static const struct ftl_nand_ops trace_ops = {
+	.read = tr_read, .prog = tr_prog, .erase = tr_erase,
+	.isbad = tr_isbad, .markbad = tr_markbad,
+};
+
+static const struct ftl_nand_ops *sim_ops(void)
+{
+	return trace ? &trace_ops : &ftl_sim_ops;
+}
+
+/* ---- environment ----------------------------------------------------------- */
+struct env {
+	struct ftl_sim *sim;
+	struct ftl *ftl;
+	struct ftl_geo geo;
+	struct ftl_params par;
+	u32 nsec;
+	u32 *ver;		/* model: current version (0 = zeroes) */
+	u32 *stable;		/* crash model: durable version */
+	u32 **pend;		/* versions written since the last flush */
+	u32 *npend, *cpend;
+	u32 next_ver;
+	u8 *wbuf, *rbuf;
+};
+
+static void fill(const struct env *e, u32 lba, u32 ver, u8 *b)
+{
+	u32 i, x = lba * 2654435761U ^ ver * 40503U;
+
+	if (!ver) {
+		memset(b, 0, e->geo.sec_size);
+		return;
+	}
+	put_unaligned_le32(lba, b);
+	put_unaligned_le32(ver, b + 4);
+	for (i = 8; i < e->geo.sec_size; i += 4) {
+		x = x * 1103515245U + 12345U;
+		put_unaligned_le32(x, b + i);
+	}
+}
+
+/* version found in b for lba, or -1 if it is not a valid pattern */
+static long decode(const struct env *e, u32 lba, const u8 *b)
+{
+	u32 ver, i;
+	u8 tmp[16384];
+
+	for (i = 0; i < e->geo.sec_size && !b[i]; i++)
+		;
+	if (i == e->geo.sec_size)
+		return 0;
+	if (get_unaligned_le32(b) != lba)
+		return -1;
+	ver = get_unaligned_le32(b + 4);
+	fill(e, lba, ver, tmp);
+	return memcmp(tmp, b, e->geo.sec_size) ? -1 : (long)ver;
+}
+
+static int env_init(struct env *e, u32 page, u32 ppb, u32 nblk, u32 sec,
+		    const struct ftl_params *par, u32 seed)
+{
+	memset(e, 0, sizeof(*e));
+	if (ftl_geo_init(&e->geo, page, ppb, nblk, sec))
+		return -1;
+	if (par)
+		e->par = *par;
+	e->sim = ftl_sim_create(page, ppb, nblk, seed);
+	e->wbuf = malloc(sec);
+	e->rbuf = malloc(sec);
+	e->next_ver = 1;
+	/* every test is reproducible on its own, whatever ran before it */
+	ftl_user_seed(seed * 7 + 1);
+	trng = 0x9e3779b97f4a7c15ULL ^ ((u64)seed << 32 | seed);
+	return e->sim && e->wbuf && e->rbuf ? 0 : -1;
+}
+
+static void model_alloc(struct env *e)
+{
+	e->ver = calloc(e->nsec, sizeof(u32));
+	e->stable = calloc(e->nsec, sizeof(u32));
+	e->pend = calloc(e->nsec, sizeof(u32 *));
+	e->npend = calloc(e->nsec, sizeof(u32));
+	e->cpend = calloc(e->nsec, sizeof(u32));
+}
+
+static void model_free(struct env *e)
+{
+	u32 i;
+
+	if (e->pend)
+		for (i = 0; i < e->nsec; i++)
+			free(e->pend[i]);
+	free(e->ver);
+	free(e->stable);
+	free(e->pend);
+	free(e->npend);
+	free(e->cpend);
+	e->ver = e->stable = e->npend = e->cpend = NULL;
+	e->pend = NULL;
+}
+
+static void env_free(struct env *e)
+{
+	if (e->ftl)
+		ftl_destroy(e->ftl);
+	ftl_sim_destroy(e->sim);
+	model_free(e);
+	free(e->wbuf);
+	free(e->rbuf);
+	memset(e, 0, sizeof(*e));
+}
+
+static int do_format(struct env *e)
+{
+	int ret;
+
+	e->ftl = ftl_create(&e->geo, sim_ops(), e->sim, &e->par);
+	if (!e->ftl)
+		return -ENOMEM;
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_format(e->ftl);
+	mutex_unlock(&e->ftl->lock);
+	if (!ret && !e->ver) {
+		e->nsec = e->ftl->user_sectors;
+		model_alloc(e);
+	}
+	return ret;
+}
+
+/* power loss: drop the instance without writing anything */
+static void do_crash(struct env *e)
+{
+	ftl_destroy(e->ftl);
+	e->ftl = NULL;
+}
+
+static int do_mount(struct env *e)
+{
+	int ret;
+
+	if (e->ftl)
+		ftl_destroy(e->ftl);
+	e->ftl = ftl_create(&e->geo, sim_ops(), e->sim, &e->par);
+	if (!e->ftl)
+		return -ENOMEM;
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_mount(e->ftl);
+	mutex_unlock(&e->ftl->lock);
+	return ret;
+}
+
+static int do_unmount(struct env *e)
+{
+	int ret;
+
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_unmount(e->ftl);
+	mutex_unlock(&e->ftl->lock);
+	ftl_destroy(e->ftl);
+	e->ftl = NULL;
+	return ret;
+}
+
+static void pend_add(struct env *e, u32 lba, u32 ver)
+{
+	if (e->npend[lba] == e->cpend[lba]) {
+		e->cpend[lba] = e->cpend[lba] ? 2 * e->cpend[lba] : 4;
+		e->pend[lba] = realloc(e->pend[lba], e->cpend[lba] * sizeof(u32));
+	}
+	e->pend[lba][e->npend[lba]++] = ver;
+}
+
+static int op_write(struct env *e, u32 lba)
+{
+	u32 ver = e->next_ver++;
+	int ret;
+
+	fill(e, lba, ver, e->wbuf);
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_write_sector(e->ftl, lba, e->wbuf);
+	mutex_unlock(&e->ftl->lock);
+	if (lba >= e->nsec)
+		return ret;
+	pend_add(e, lba, ver);	/* even a failed write may have landed */
+	if (!ret)
+		e->ver[lba] = ver;
+	return ret;
+}
+
+static int op_trim(struct env *e, u32 lba, u32 n)
+{
+	u32 i;
+	int ret;
+
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_trim(e->ftl, lba, n);
+	mutex_unlock(&e->ftl->lock);
+	for (i = lba; i < lba + n; i++) {
+		pend_add(e, i, 0);
+		if (!ret)
+			e->ver[i] = 0;
+	}
+	return ret;
+}
+
+static int op_flush(struct env *e)
+{
+	u32 i;
+	int ret;
+
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_flush(e->ftl);
+	mutex_unlock(&e->ftl->lock);
+	if (ret)
+		return ret;
+	for (i = 0; i < e->nsec; i++) {
+		if (e->npend[i]) {
+			e->stable[i] = e->ver[i];
+			e->npend[i] = 0;
+		}
+	}
+	return 0;
+}
+
+static int op_read(struct env *e, u32 lba, long *ver)
+{
+	int ret;
+
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_read_sector(e->ftl, lba, e->rbuf);
+	mutex_unlock(&e->ftl->lock);
+	if (ret)
+		return ret;
+	*ver = decode(e, lba, e->rbuf);
+	return 0;
+}
+
+/* every sector must read back as the model says */
+static int verify_all(struct env *e)
+{
+	u32 lba;
+	long v;
+
+	for (lba = 0; lba < e->nsec; lba++) {
+		CHECK(op_read(e, lba, &v) == 0, "read lba %u", lba);
+		CHECK(v == e->ver[lba], "lba %u: read version %ld, expected %u",
+		      lba, v, e->ver[lba]);
+	}
+	return 0;
+}
+
+/* after a crash: each sector holds its stable or a pending version */
+static int verify_crash(struct env *e)
+{
+	u32 lba, i;
+	long v;
+
+	for (lba = 0; lba < e->nsec; lba++) {
+		bool ok;
+
+		CHECK(op_read(e, lba, &v) == 0, "read lba %u", lba);
+		ok = v == e->stable[lba];
+		for (i = 0; !ok && i < e->npend[lba]; i++)
+			ok = v == e->pend[lba][i];
+		CHECK(ok, "lba %u: version %ld after crash, stable %u, %u pending",
+		      lba, v, e->stable[lba], e->npend[lba]);
+		e->ver[lba] = v;
+		e->stable[lba] = v;
+		e->npend[lba] = 0;
+	}
+	return 0;
+}
+
+static int check_structure(struct env *e)
+{
+	u32 keys = 0, lba, mapped = 0;
+	int ret;
+
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_btree_check(e->ftl, &keys);
+	mutex_unlock(&e->ftl->lock);
+	CHECK(ret == 0, "btree_check %d", ret);
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_check_counts(e->ftl);
+	mutex_unlock(&e->ftl->lock);
+	CHECK(ret == 0, "valid-count accounting off in %d blocks", ret);
+	CHECK(e->sim->violations == 0, "%llu NAND rule violations",
+	      (unsigned long long)e->sim->violations);
+	CHECK(ftl_user_warnings == 0, "%lu WARNs", ftl_user_warnings);
+	if (e->ver && !e->ftl->md.n && !ftl_stream_pending(e->ftl)) {
+		for (lba = 0; lba < e->nsec; lba++)
+			mapped += e->ver[lba] != 0;
+		CHECK(keys == mapped, "tree has %u keys, model %u", keys, mapped);
+	}
+	return 0;
+}
+
+/* ---- tests ------------------------------------------------------------------ */
+
+static int t_basic(void)
+{
+	struct env e;
+	u32 sec;
+	long v;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 1) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	CHECK(e.nsec > 100, "size %u", e.nsec);
+	CHECK(op_read(&e, 5, &v) == 0 && v == 0, "unmapped reads zero");
+	CHECK(op_write(&e, 5) == 0, "write");
+	CHECK(op_read(&e, 5, &v) == 0 && v == e.ver[5], "read staged");
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(op_read(&e, 5, &v) == 0 && v == e.ver[5], "read flushed");
+	CHECK(op_write(&e, 5) == 0 && op_write(&e, 6) == 0, "overwrite");
+	CHECK(op_trim(&e, 6, 1) == 0, "trim");
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(do_unmount(&e) == 0, "unmount");
+	CHECK(do_mount(&e) == 0, "mount");
+	CHECK(verify_all(&e) == 0, "verify after remount");
+	CHECK(check_structure(&e) == 0, "structure");
+	CHECK(e.ftl->user_sectors == e.nsec, "size survives");
+	CHECK(op_write(&e, e.nsec) == -EINVAL, "out of range write refused");
+	CHECK(ftl_peek_sec_size(&ftl_sim_ops, e.sim, 2048, 32, &sec) == 0 && sec == 512,
+	      "sector size read back from the superblock");
+	env_free(&e);
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 1) == 0, "init");
+	CHECK(ftl_peek_sec_size(&ftl_sim_ops, e.sim, 2048, 32, &sec) == -ENODATA,
+	      "blank device has no volume");
+	CHECK(do_mount(&e) == -ENODATA, "blank device does not mount");
+	env_free(&e);
+	return 0;
+}
+
+/* Overwriting one lba never costs more than one memdelta entry. */
+static int t_coalesce(void)
+{
+	struct env e;
+	u32 i;
+	u64 progs;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 2) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 1000; i++)
+		CHECK(op_write(&e, 42) == 0, "write %u", i);
+	progs = e.ftl->stats.prog_data;
+	CHECK(progs == 0, "staged rewrites programmed %llu pages",
+	      (unsigned long long)progs);
+	CHECK(e.ftl->md.n == 0, "nothing mapped before program");
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(e.ftl->md.n == 1, "one memdelta entry, got %u", e.ftl->md.n);
+	for (i = 0; i < 50; i++) {
+		CHECK(op_write(&e, 42) == 0 && op_flush(&e) == 0, "write+flush");
+	}
+	CHECK(e.ftl->md.n == 1, "still one entry, got %u", e.ftl->md.n);
+	CHECK(op_trim(&e, 42, 1) == 0 && e.ftl->md.n == 1, "trim coalesces");
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+	return 0;
+}
+
+/* Small fan-out: deep trees, many splits, merges back down to empty. */
+static int t_splits(void)
+{
+	struct ftl_params par = { .node_cap = 8, .memdelta_max = 512,
+				  .user_sectors = 6000 };
+	struct env e;
+	u32 i, maxdepth = 0, lba;
+
+	CHECK(env_init(&e, 2048, 32, 512, 512, &par, 3) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i += 2) {	/* ascending: right-edge splits */
+		CHECK(op_write(&e, i) == 0, "write %u", i);
+		maxdepth = max(maxdepth, e.ftl->depth);
+	}
+	for (i = 0; i < 4000; i++) {		/* random: splits in the middle */
+		CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "write");
+		maxdepth = max(maxdepth, e.ftl->depth);
+	}
+	CHECK(op_flush(&e) == 0, "flush");
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_commit(e.ftl) == 0, "commit");
+	mutex_unlock(&e.ftl->lock);
+	maxdepth = max(maxdepth, e.ftl->depth);
+	CHECK(maxdepth >= 4, "depth reached only %u", maxdepth);
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure deep");
+	fprintf(stderr, "  splits: depth %u, %llu node pages written\n",
+		maxdepth, (unsigned long long)e.ftl->stats.prog_node);
+
+	/* trim in a scattered order until empty: removals + sibling merges */
+	for (i = 0; i < e.nsec; i++) {
+		lba = (i * 7919U) % e.nsec;
+		CHECK(op_trim(&e, lba, 1) == 0, "trim");
+		if (i % 997 == 0) {
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_commit(e.ftl) == 0, "commit");
+			mutex_unlock(&e.ftl->lock);
+			CHECK(check_structure(&e) == 0, "structure while shrinking");
+		}
+	}
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_commit(e.ftl) == 0, "commit");
+	mutex_unlock(&e.ftl->lock);
+	CHECK(e.ftl->depth == 0 && e.ftl->root == FTL_PPA_NONE,
+	      "empty tree, depth %u", e.ftl->depth);
+	CHECK(check_structure(&e) == 0, "structure empty");
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify empty");
+	env_free(&e);
+	return 0;
+}
+
+/* Random workload with remounts, model checked. */
+static int t_random(u32 page, u32 ppb, u32 nblk, u32 sec,
+		    const struct ftl_params *par, u32 nops, u32 seed)
+{
+	struct env e;
+	u32 i, lba, n;
+	long v;
+
+	CHECK(env_init(&e, page, ppb, nblk, sec, par, seed) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < nops; i++) {
+		u32 r = rnd_below(100);
+
+		lba = rnd_below(e.nsec);
+		if (r < 60) {
+			CHECK(op_write(&e, lba) == 0, "write op %u", i);
+		} else if (r < 68) {
+			n = 1 + rnd_below(8);
+			n = min(n, e.nsec - lba);
+			CHECK(op_trim(&e, lba, n) == 0, "trim op %u", i);
+		} else if (r < 90) {
+			CHECK(op_read(&e, lba, &v) == 0, "read op %u", i);
+			CHECK(v == e.ver[lba], "op %u lba %u: %ld vs %u", i, lba, v,
+			      e.ver[lba]);
+		} else if (r < 98) {
+			CHECK(op_flush(&e) == 0, "flush op %u", i);
+		} else if (r < 99) {
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_maintain(e.ftl, true) == 0, "maintain");
+			mutex_unlock(&e.ftl->lock);
+		} else {
+			CHECK(do_unmount(&e) == 0, "unmount op %u", i);
+			CHECK(do_mount(&e) == 0, "mount op %u", i);
+			CHECK(check_structure(&e) == 0, "structure after remount");
+		}
+	}
+	CHECK(verify_all(&e) == 0, "final verify");
+	CHECK(check_structure(&e) == 0, "final structure");
+	fprintf(stderr, "  random %ux%u: depth %u, %llu commits, %llu+%llu GC blocks, %llu moved, %llu erases, %llu NAND programs for %llu sector writes\n",
+		page, sec, e.ftl->depth, (unsigned long long)e.ftl->stats.commits,
+		(unsigned long long)e.ftl->stats.gc_data_blocks,
+		(unsigned long long)e.ftl->stats.gc_node_blocks,
+		(unsigned long long)e.ftl->stats.gc_moved,
+		(unsigned long long)e.sim->nerase, (unsigned long long)e.sim->nprog,
+		(unsigned long long)e.ftl->stats.user_writes);
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "final remount");
+	CHECK(verify_all(&e) == 0, "verify after final remount");
+	CHECK(check_structure(&e) == 0, "structure after final remount");
+	env_free(&e);
+	return 0;
+}
+
+/* Fill to capacity, then overwrite it several times over: GC must keep up. */
+static int t_gc_fill(void)
+{
+	struct ftl_params par = { .memdelta_max = 256 };
+	struct env e;
+	u32 i, pass;
+	u64 user_pages, nand_pages;
+
+	CHECK(env_init(&e, 2048, 32, 128, 2048, &par, 4) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)
+		CHECK(op_write(&e, i) == 0, "fill %u", i);
+	CHECK(op_flush(&e) == 0, "flush");
+	for (pass = 0; pass < 5; pass++) {
+		for (i = 0; i < e.nsec; i++)
+			CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "pass %u write %u",
+			      pass, i);
+		CHECK(op_flush(&e) == 0, "flush");
+		CHECK(check_structure(&e) == 0, "structure pass %u", pass);
+	}
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(e.ftl->stats.gc_data_blocks > 50, "GC ran %llu times",
+	      (unsigned long long)e.ftl->stats.gc_data_blocks);
+	user_pages = e.ftl->stats.user_writes;
+	nand_pages = e.sim->nprog;
+	fprintf(stderr, "  gc_fill: %u sectors, %llu GC data + %llu node blocks, WA %.2f, ec spread %u..%u\n",
+		e.nsec, (unsigned long long)e.ftl->stats.gc_data_blocks,
+		(unsigned long long)e.ftl->stats.gc_node_blocks,
+		(double)nand_pages / (double)user_pages, 0U, 0U);
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify after remount");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * One crash scenario: format, run the workload with a power cut armed after
+ * `cut` program/erase operations, remount (repeating if the mount itself is
+ * cut), verify, then prove the volume keeps working.
+ */
+struct crash_cfg {
+	u32 page, ppb, nblk, sec;
+	struct ftl_params par;
+	u32 nops;
+	u32 seed;
+};
+
+static int workload_step(struct env *e, u32 i)
+{
+	u32 r = rnd_below(100), lba = rnd_below(e->nsec), n;
+	long v;
+	int ret;
+
+	if (r < 62)
+		return op_write(e, lba);
+	if (r < 72) {
+		n = min(1 + rnd_below(6), e->nsec - lba);
+		return op_trim(e, lba, n);
+	}
+	if (r < 84) {
+		ret = op_read(e, lba, &v);
+		if (!ret && v != e->ver[lba]) {
+			fprintf(stderr, "live read mismatch lba %u: %ld vs %u (op %u)\n",
+				lba, v, e->ver[lba], i);
+			return -EBADMSG;
+		}
+		return ret;
+	}
+	if (r < 97)
+		return op_flush(e);
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_maintain(e->ftl, false);
+	mutex_unlock(&e->ftl->lock);
+	return ret;
+}
+
+static int crash_once(const struct crash_cfg *c, s64 cut, s64 mount_cut,
+		      u64 *ops_used)
+{
+	struct env e;
+	u32 i, tries;
+	int ret = 0;
+
+	CHECK(env_init(&e, c->page, c->ppb, c->nblk, c->sec, &c->par, c->seed) == 0,
+	      "init");
+	CHECK(do_format(&e) == 0, "format");
+	ftl_sim_cut_after(e.sim, cut);
+	for (i = 0; i < c->nops; i++) {
+		ret = workload_step(&e, i);
+		if (ret == -EBADMSG)
+			CHECK(0, "data mismatch before the cut");
+		if (ret)
+			break;
+	}
+	if (ops_used)
+		*ops_used = e.sim->ops;
+	if (cut < 0)
+		fprintf(stderr, "  workload: %llu program/erase ops = %llu commits, %llu superblocks (2 anchors x %u pages), %llu GC data + %llu GC node blocks, %llu log pages, %llu node pages, %llu erases\n",
+			(unsigned long long)e.sim->ops,
+			(unsigned long long)e.ftl->stats.commits,
+			(unsigned long long)e.ftl->stats.prog_super, c->ppb,
+			(unsigned long long)e.ftl->stats.gc_data_blocks,
+			(unsigned long long)e.ftl->stats.gc_node_blocks,
+			(unsigned long long)e.ftl->stats.prog_log,
+			(unsigned long long)e.ftl->stats.prog_node,
+			(unsigned long long)e.sim->nerase);
+	do_crash(&e);
+	ftl_sim_power_on(&e.sim[0]);
+	/* optionally cut the recovery mount too, then mount for real */
+	for (tries = 0; tries < 3; tries++) {
+		if (mount_cut >= 0 && tries == 0)
+			ftl_sim_cut_after(e.sim, mount_cut);
+		ret = do_mount(&e);
+		ftl_sim_power_on(e.sim);
+		if (!ret)
+			break;
+		CHECK(mount_cut >= 0 && tries == 0, "mount failed (%d) after cut %lld",
+		      ret, (long long)cut);
+		do_crash(&e);
+	}
+	CHECK(ret == 0, "mount after cut %lld: %d", (long long)cut, ret);
+	CHECK(verify_crash(&e) == 0, "crash model, cut %lld", (long long)cut);
+	CHECK(check_structure(&e) == 0, "structure, cut %lld", (long long)cut);
+	/* the volume must be fully usable afterwards */
+	for (i = 0; i < 60; i++) {
+		ret = workload_step(&e, i);
+		CHECK(ret == 0, "post-crash op %u: %d", i, ret);
+	}
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "clean remount");
+	CHECK(verify_all(&e) == 0, "verify after clean remount");
+	CHECK(check_structure(&e) == 0, "structure after clean remount");
+	env_free(&e);
+	return 0;
+}
+
+/* Cut at every operation index of a fixed workload (exhaustive). */
+static int t_crash_sweep(const struct crash_cfg *c, u32 stride, int with_mount_cut)
+{
+	u64 total = 0;
+	s64 cut;
+	u32 runs = 0;
+
+	CHECK(crash_once(c, -1, -1, &total) == 0, "baseline");
+	for (cut = 0; cut < (s64)total; cut += stride) {
+		s64 mc = with_mount_cut ? (s64)rnd_below(40) : -1;
+
+		if (crash_once(c, cut, mc, NULL))
+			return -1;
+		runs++;
+	}
+	fprintf(stderr, "  crash sweep %ux%u: %u cut points over %llu ops%s\n",
+		c->page, c->sec, runs, (unsigned long long)total,
+		with_mount_cut ? " (+ cut during recovery)" : "");
+	return 0;
+}
+
+/* Long life: many crashes on one volume, no reformat in between. */
+static int t_crash_long(const struct crash_cfg *c, u32 crashes)
+{
+	struct env e;
+	u32 k, i, tries;
+	int ret;
+
+	CHECK(env_init(&e, c->page, c->ppb, c->nblk, c->sec, &c->par, c->seed) == 0,
+	      "init");
+	trng ^= 0xabcdef12345ULL;
+	CHECK(do_format(&e) == 0, "format");
+	for (k = 0; k < crashes; k++) {
+		ftl_sim_cut_after(e.sim, 1 + rnd_below(c->nops));
+		for (i = 0; i < c->nops; i++) {
+			ret = workload_step(&e, i);
+			if (ret == -EBADMSG)
+				CHECK(0, "live mismatch, crash %u", k);
+			if (ret)
+				break;
+		}
+		do_crash(&e);
+		ftl_sim_power_on(e.sim);
+		for (tries = 0; tries < 4; tries++) {
+			if (tries == 0 && (k & 3) == 1)	/* cut the recovery too */
+				ftl_sim_cut_after(e.sim, rnd_below(30));
+			ret = do_mount(&e);
+			ftl_sim_power_on(e.sim);
+			if (!ret)
+				break;
+			do_crash(&e);
+		}
+		CHECK(ret == 0, "mount after crash %u: %d", k, ret);
+		CHECK(verify_crash(&e) == 0, "crash %u", k);
+		CHECK(check_structure(&e) == 0, "structure crash %u", k);
+	}
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "final remount");
+	CHECK(verify_all(&e) == 0, "final verify");
+	fprintf(stderr, "  crash long: %u crashes, %llu erases, %llu programs\n",
+		crashes, (unsigned long long)e.sim->nerase,
+		(unsigned long long)e.sim->nprog);
+	env_free(&e);
+	return 0;
+}
+
+/* A torn log page at the tail: flushed data survives, replay stops there. */
+static int t_torn_tail(void)
+{
+	struct env e;
+	u32 i;
+	u64 before;
+	long v;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 5) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 40; i++)
+		CHECK(op_write(&e, i) == 0, "write");
+	CHECK(op_flush(&e) == 0, "flush");
+	for (i = 0; i < 8; i++)		/* two staged data pages' worth */
+		CHECK(op_write(&e, 100 + i) == 0, "write");
+	/* program the data pages, then tear the log page that maps them */
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_stream_program(e.ftl, FTL_ST_USER) == 0, "program");
+	mutex_unlock(&e.ftl->lock);
+	before = e.sim->ops;
+	ftl_sim_cut_after(e.sim, 0);	/* the very next op: the log page */
+	CHECK(op_flush(&e) != 0, "flush must fail");
+	CHECK(e.sim->ops == before + 1, "exactly the log page was cut");
+	do_crash(&e);
+	ftl_sim_power_on(e.sim);
+	CHECK(do_mount(&e) == 0, "mount");
+	for (i = 0; i < 40; i++) {
+		CHECK(op_read(&e, i, &v) == 0 && v == e.ver[i], "flushed lba %u", i);
+	}
+	CHECK(verify_crash(&e) == 0, "crash model");
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+	return 0;
+}
+
+/* Program failures retire blocks; erase failures and factory bad blocks. */
+static int t_bad_blocks(void)
+{
+	struct ftl_params par = { .memdelta_max = 256 };
+	struct env e;
+	u32 i, bad = 0;
+
+	CHECK(env_init(&e, 2048, 32, 128, 2048, &par, 6) == 0, "init");
+	ftl_sim_set_bad(e.sim, 0);	/* first anchor candidate */
+	ftl_sim_set_bad(e.sim, 3);
+	ftl_sim_set_bad(e.sim, 40);
+	CHECK(do_format(&e) == 0, "format with bad blocks");
+	CHECK(e.ftl->anchor[0] == 1 && e.ftl->anchor[1] == 2, "anchors %u %u",
+	      e.ftl->anchor[0], e.ftl->anchor[1]);
+	e.sim->fail_prog_every = 499;	/* 8 program failures, spread out */
+	e.sim->fail_prog_budget = 8;
+	e.sim->fail_erase_blk = 60;
+	for (i = 0; i < 4 * e.nsec; i++) {
+		int r = op_write(&e, rnd_below(e.nsec));
+
+		CHECK(r == 0, "write %u: %d (free %u reserve %u, %llu prog fails)", i, r,
+		      e.ftl->nfree, e.ftl->reserve,
+		      (unsigned long long)e.ftl->stats.prog_fail);
+		if (i % 50 == 0)
+			CHECK(op_flush(&e) == 0, "flush");
+	}
+	e.sim->fail_prog_every = 0;
+	CHECK(op_flush(&e) == 0, "flush");
+	mutex_lock(&e.ftl->lock);
+	for (i = 0; i < 8; i++)
+		CHECK(ftl_maintain(e.ftl, false) == 0, "maintain");
+	mutex_unlock(&e.ftl->lock);
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	for (i = 0; i < e.geo.nblocks; i++)
+		bad += e.sim->bad[i];
+	CHECK(bad >= 3 + 8, "only %u bad blocks", bad);
+	CHECK(e.ftl->stats.prog_fail == 8, "prog failures %llu",
+	      (unsigned long long)e.ftl->stats.prog_fail);
+	fprintf(stderr, "  bad blocks: %u bad after %llu program failures\n", bad,
+		(unsigned long long)e.ftl->stats.prog_fail);
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify after remount");
+	CHECK(check_structure(&e) == 0, "structure after remount");
+	env_free(&e);
+	return 0;
+}
+
+/* Corrected reads schedule a scrub; uncorrectable data reads fail cleanly. */
+static int t_read_errors(void)
+{
+	struct env e;
+	u32 i, ppa, blk;
+	long v;
+	int ret;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 7) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 64; i++)
+		CHECK(op_write(&e, i) == 0, "write");
+	CHECK(op_flush(&e) == 0, "flush");
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_map_lookup(e.ftl, 10, &ppa) == 0, "lookup");
+	mutex_unlock(&e.ftl->lock);
+	blk = ftl_ppa_blk(e.ftl, ppa);
+	e.sim->flip_page = ftl_ppa_page(e.ftl, ppa);
+	CHECK(op_read(&e, 10, &v) == 0 && v == e.ver[10], "corrected read");
+	CHECK(e.ftl->bi[blk].flags & FTL_BF_SCRUB, "scrub flagged");
+	e.sim->flip_page = 0xffffffffU;
+	/* close the open block so the scrub can run */
+	for (i = 0; i < 400; i++)
+		CHECK(op_write(&e, 100 + (i % 200)) == 0, "write");
+	CHECK(op_flush(&e) == 0, "flush");
+	mutex_lock(&e.ftl->lock);
+	for (i = 0; i < 4; i++)
+		CHECK(ftl_maintain(e.ftl, false) == 0, "maintain");
+	CHECK(ftl_map_lookup(e.ftl, 10, &ppa) == 0, "lookup");
+	mutex_unlock(&e.ftl->lock);
+	CHECK(ftl_ppa_blk(e.ftl, ppa) != blk, "scrubbed block was relocated");
+	CHECK(verify_all(&e) == 0, "verify");
+
+	e.sim->ecc_page = ftl_ppa_page(e.ftl, ppa);
+	mutex_lock(&e.ftl->lock);
+	ret = ftl_read_sector(e.ftl, 10, e.rbuf);
+	mutex_unlock(&e.ftl->lock);
+	CHECK(ret == -EIO, "uncorrectable read returns -EIO, got %d", ret);
+	e.sim->ecc_page = 0xffffffffU;
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+	return 0;
+}
+
+/* The DMA rules are enforced, not just followed. */
+static int t_dma_rules(void)
+{
+	struct env e;
+	u8 stackbuf[2048] __attribute__((aligned(64)));
+	u8 *heap = aligned_alloc(64, 4096);
+	u8 *dma;
+	unsigned long w0;
+	int ret;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 8) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	CHECK(ftl_user_warnings == 0, "clean so far");
+	w0 = ftl_user_warnings;
+	mutex_lock(&e.ftl->lock);
+	ret = ftl_nand_read(e.ftl, 0, 0, stackbuf, 2048);
+	CHECK(ret == -EINVAL, "stack buffer refused (%d)", ret);
+	ret = ftl_nand_read(e.ftl, 0, 0, heap, 2048);
+	CHECK(ret == -EINVAL, "plain heap buffer refused (%d)", ret);
+	dma = ftl_dma_alloc(2048);
+	ret = ftl_nand_read(e.ftl, 0, 0, dma + 4, 512);
+	CHECK(ret == -EINVAL, "misaligned buffer refused (%d)", ret);
+	ret = ftl_nand_read(e.ftl, 0, 0, dma, 2048);
+	CHECK(ret == 0, "proper DMA buffer accepted (%d)", ret);
+	dma[2048] = 0;	/* overrun into the red zone */
+	ret = ftl_nand_read(e.ftl, 0, 0, dma, 2048);
+	CHECK(ret == -EINVAL, "overrun detected (%d)", ret);
+	dma[2048] = 0xa5;
+	ftl_dma_free(dma);
+	mutex_unlock(&e.ftl->lock);
+	CHECK(ftl_user_warnings == w0, "checks returned errors without WARN noise");
+	free(heap);
+	env_free(&e);
+	CHECK(ftl_dma_outstanding() == 0, "%lu DMA buffers leaked",
+	      ftl_dma_outstanding());
+	return 0;
+}
+
+/* On-flash parsing is alignment-independent (byte-wise LE helpers). */
+static int t_unaligned(void)
+{
+	struct env e;
+	u8 *raw = malloc(2048 + 8), *src;
+	u32 off;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 9) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	src = ftl_sim_page(e.sim, ftl_ppa_page(e.ftl, e.ftl->sb_ppa));
+	for (off = 0; off < 8; off++) {
+		memcpy(raw + off, src, 2048);
+		CHECK(ftl_hdr_check(e.ftl, raw + off, FTL_MAGIC_SUPER),
+		      "superblock parses at offset %u", off);
+		CHECK(get_unaligned_le32(raw + off + FTL_SB_USER_SECTORS) == e.nsec,
+		      "field read at offset %u", off);
+		raw[off + 100] ^= 1;
+		CHECK(!ftl_hdr_check(e.ftl, raw + off, FTL_MAGIC_SUPER),
+		      "one flipped bit fails the CRC at offset %u", off);
+	}
+	free(raw);
+	env_free(&e);
+	return 0;
+}
+
+/* Hundreds of commits: the superblock ping-pongs between both anchors. */
+static int t_anchor_pingpong(void)
+{
+	struct env e;
+	u32 i, seen[2] = { 0, 0 };
+
+	CHECK(env_init(&e, 2048, 16, 64, 512, NULL, 10) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 100; i++) {
+		CHECK(op_write(&e, i % e.nsec) == 0, "write");
+		mutex_lock(&e.ftl->lock);
+		CHECK(ftl_flush(e.ftl) == 0 && ftl_commit(e.ftl) == 0, "commit");
+		mutex_unlock(&e.ftl->lock);
+		seen[e.ftl->sb_cur]++;
+	}
+	CHECK(seen[0] && seen[1], "both anchors used (%u/%u)", seen[0], seen[1]);
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(e.ftl->sb_seq >= 100, "sb_seq %llu", (unsigned long long)e.ftl->sb_seq);
+	CHECK(verify_all(&e) == 0, "verify");
+	env_free(&e);
+	return 0;
+}
+
+/* Wear: dynamic (least-worn allocation) plus static levelling of cold data. */
+static int t_wear(void)
+{
+	struct ftl_params par = { .memdelta_max = 256 };
+	struct env e;
+	u32 i, b, lo = ~0U, hi = 0, hot;
+
+	CHECK(env_init(&e, 2048, 16, 96, 2048, &par, 11) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)		/* cold data everywhere */
+		CHECK(op_write(&e, i) == 0, "fill");
+	hot = e.nsec / 10;
+	for (i = 0; i < 60 * e.nsec; i++) {	/* hammer 10% of the space */
+		CHECK(op_write(&e, rnd_below(hot)) == 0, "hot write");
+		if (i % 64 == 0) {
+			CHECK(op_flush(&e) == 0, "flush");
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_wear_level(e.ftl, 8) == 0, "wear level");
+			mutex_unlock(&e.ftl->lock);
+		}
+	}
+	for (b = FTL_ANCHOR_SCAN; b < e.geo.nblocks; b++) {
+		if (e.ftl->bi[b].state == FTL_BS_BAD)
+			continue;
+		lo = min(lo, e.ftl->bi[b].ec);
+		hi = max(hi, e.ftl->bi[b].ec);
+	}
+	fprintf(stderr, "  wear: erase counts %u..%u after %u hot writes\n", lo, hi,
+		60 * e.nsec);
+	CHECK(lo > 0, "a block was never erased (cold data pinned it)");
+	CHECK(hi - lo <= hi / 2 + 16, "wear spread %u..%u too wide", lo, hi);
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	for (b = FTL_ANCHOR_SCAN; b < e.geo.nblocks; b++)
+		if (e.ftl->bi[b].state != FTL_BS_BAD)
+			CHECK(e.ftl->bi[b].ec >= lo, "erase counts persisted");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * A data block emptied by overwrites may only be erased once the log entries
+ * that emptied it are durable. Force exactly that sequence: overwrite a whole
+ * block without a flush, let GC release it, make the allocator hand it out
+ * again for new data, then cut the power before any log sync.
+ */
+static int t_reuse_before_sync(void)
+{
+	struct ftl_params par = { .memdelta_max = 4096 };
+	struct env e;
+	u32 i, a, ppa, b;
+
+	CHECK(env_init(&e, 2048, 16, 64, 2048, &par, 12) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 15; i++)		/* exactly one data block */
+		CHECK(op_write(&e, i) == 0, "fill");
+	CHECK(op_flush(&e) == 0, "flush");
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_map_lookup(e.ftl, 0, &ppa) == 0, "lookup");
+	mutex_unlock(&e.ftl->lock);
+	a = ftl_ppa_blk(e.ftl, ppa);
+	for (i = 0; i < 15; i++)		/* empty it, no flush */
+		CHECK(op_write(&e, i) == 0, "overwrite");
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_stream_program(e.ftl, FTL_ST_USER) == 0, "program");
+	mutex_unlock(&e.ftl->lock);
+	/* make the old block close (its open successor must move on) */
+	for (i = 0; i < 15; i++)
+		CHECK(op_write(&e, 20 + i) == 0, "spill");
+	CHECK(e.ftl->bi[a].state == FTL_BS_CLOSED && e.ftl->bi[a].valid == 0,
+	      "block %u closed and empty (state %u valid %u)", a,
+	      e.ftl->bi[a].state, e.ftl->bi[a].valid);
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_gc_block(e.ftl, a) == 0, "release");
+	mutex_unlock(&e.ftl->lock);
+	CHECK(e.ftl->bi[a].state == FTL_BS_FREE, "released");
+	/* the allocator prefers low erase counts: make block a the obvious pick */
+	for (b = 0; b < e.geo.nblocks; b++)
+		if (b != a && e.ftl->bi[b].state == FTL_BS_FREE)
+			e.ftl->bi[b].ec += 1000;
+	for (i = 0; i < 45 && e.ftl->bi[a].state == FTL_BS_FREE; i++)
+		CHECK(op_write(&e, 100 + i) == 0, "reuse");
+	CHECK(e.ftl->bi[a].state == FTL_BS_OPEN, "block %u reused", a);
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_stream_program(e.ftl, FTL_ST_USER) == 0, "program");
+	mutex_unlock(&e.ftl->lock);
+	do_crash(&e);			/* no flush since the overwrites */
+	CHECK(do_mount(&e) == 0, "mount");
+	CHECK(verify_crash(&e) == 0, "crash model");
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * A CRC-valid log page that does not continue the chain (here: an older page
+ * of the same volume copied behind the tail) must end the replay.
+ */
+static int t_stale_log_page(void)
+{
+	struct env e;
+	u32 tail, cur, pg;
+	long v;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 13) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	tail = ftl_ppa_page(e.ftl, ftl_log_tail_ppa(e.ftl));
+	CHECK(op_write(&e, 1) == 0 && op_flush(&e) == 0, "v1");
+	CHECK(op_write(&e, 1) == 0 && op_flush(&e) == 0, "v2");
+	cur = e.ftl->log.cur_blk;
+	pg = e.ftl->log.next_page;
+	CHECK(ftl_blk_page(e.ftl, cur, pg) == tail + 2, "two log pages after the tail");
+	do_crash(&e);
+	/* plant a copy of the first page (seq/prev of an older position) */
+	memcpy(ftl_sim_page(e.sim, tail + 2), ftl_sim_page(e.sim, tail), 2048);
+	e.sim->pstate[tail + 2] = SIM_PROGRAMMED;
+	e.sim->next_prog[cur] = pg + 1;
+	CHECK(do_mount(&e) == 0, "mount");
+	CHECK(op_read(&e, 1, &v) == 0 && v == e.ver[1], "lba 1 is %ld, want %u", v,
+	      e.ver[1]);
+	CHECK(verify_crash(&e) == 0, "crash model");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * A log page torn in the middle of its entries keeps a perfect header (magic,
+ * seq, prev, count): only the CRC can tell. Replay must drop the whole page.
+ * Same for the newest superblock: mount must fall back to the previous one.
+ */
+static int t_torn_contents(void)
+{
+	struct env e;
+	u32 i, sb_before;
+	u64 ops0;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, NULL, 14) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 40; i++)
+		CHECK(op_write(&e, i) == 0, "write");
+	CHECK(op_flush(&e) == 0, "flush");
+	for (i = 0; i < 40; i++)	/* 40 entries pending in the log page */
+		CHECK(op_write(&e, 100 + i) == 0, "write");
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_stream_program(e.ftl, FTL_ST_USER) == 0, "program");
+	mutex_unlock(&e.ftl->lock);
+	e.sim->tear_mode = 1;
+	e.sim->tear_bytes = FTL_HDR_SIZE + 17 * FTL_LOG_ENT_SIZE + 5;
+	ftl_sim_cut_after(e.sim, 0);
+	CHECK(op_flush(&e) != 0, "flush is cut");
+	do_crash(&e);
+	ftl_sim_power_on(e.sim);
+	CHECK(do_mount(&e) == 0, "mount after torn log page");
+	CHECK(verify_crash(&e) == 0, "crash model (torn log page)");
+	CHECK(check_structure(&e) == 0, "structure");
+
+	/* now tear a superblock inside its payload: an empty commit programs
+	 * only the EC pages and then the superblock */
+	CHECK(op_write(&e, 7) == 0 && op_flush(&e) == 0, "write");
+	mutex_lock(&e.ftl->lock);
+	CHECK(ftl_commit(e.ftl) == 0, "commit A");
+	sb_before = (u32)e.ftl->sb_seq;
+	ops0 = e.sim->ops;
+	e.sim->tear_bytes = FTL_SB_LOG_TAIL + 2;
+	ftl_sim_cut_after(e.sim, e.ftl->nr_ec_pages);
+	CHECK(ftl_commit(e.ftl) != 0, "commit B is cut");
+	mutex_unlock(&e.ftl->lock);
+	CHECK(e.sim->ops == ops0 + e.ftl->nr_ec_pages + 1,
+	      "the cut hit the superblock (op %llu of the commit)",
+	      (unsigned long long)(e.sim->ops - ops0));
+	CHECK(e.sim->pstate[ftl_ppa_page(e.ftl, e.ftl->sb_ppa) + 1] == SIM_TORN,
+	      "torn superblock page on flash");
+	do_crash(&e);
+	ftl_sim_power_on(e.sim);
+	CHECK(do_mount(&e) == 0, "mount after torn superblock");
+	CHECK(e.ftl->sb_seq == sb_before + 1, "fell back to sb %u (+1 for the mount), got %llu",
+	      sb_before, (unsigned long long)e.ftl->sb_seq);
+	CHECK(verify_crash(&e) == 0, "crash model (torn superblock)");
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+	return 0;
+}
+
+/* ---- main ---------------------------------------------------------------------- */
+
+struct tdef {
+	const char *name;
+	int (*fn)(void);
+};
+
+static int t_random_small(void)
+{
+	struct ftl_params par = { .node_cap = 16, .memdelta_max = 256,
+				  .user_sectors = 1500, .log_max_blocks = 3 };
+
+	return t_random(2048, 32, 96, 512, &par, 40000, 21);
+}
+
+static int t_random_spp1(void)
+{
+	struct ftl_params par = { .memdelta_max = 300 };
+
+	return t_random(4096, 32, 96, 4096, &par, 40000, 22);
+}
+
+static int t_random_ipad(void)
+{
+	/* the iPad's shape: 16 KiB pages, 4 KiB sectors, real fan-out */
+	struct ftl_params par = { .memdelta_max = 2048 };
+
+	return t_random(16384, 64, 48, 4096, &par, 60000, 23);
+}
+
+static const struct crash_cfg crash_small = {
+	.page = 2048, .ppb = 16, .nblk = 64, .sec = 512,
+	.par = { .node_cap = 16, .memdelta_max = 200, .user_sectors = 600,
+		 .log_max_blocks = 3 },
+	.nops = 3000, .seed = 31,
+};
+
+static const struct crash_cfg crash_spp1 = {
+	.page = 2048, .ppb = 16, .nblk = 64, .sec = 2048,
+	.par = { .memdelta_max = 160, .log_max_blocks = 2 },
+	.nops = 3000, .seed = 32,
+};
+
+static int t_crash_sweep_small(void)
+{
+	return t_crash_sweep(&crash_small, 1, 0);
+}
+
+static int t_crash_sweep_mount(void)
+{
+	return t_crash_sweep(&crash_small, 3, 1);
+}
+
+static int t_crash_sweep_spp1(void)
+{
+	return t_crash_sweep(&crash_spp1, 1, 0);
+}
+
+static int t_crash_long_small(void)
+{
+	return t_crash_long(&crash_small, 300);
+}
+
+static int t_crash_long_spp1(void)
+{
+	return t_crash_long(&crash_spp1, 300);
+}
+
+static const struct tdef tests[] = {
+	{ "basic", t_basic },
+	{ "coalesce", t_coalesce },
+	{ "dma_rules", t_dma_rules },
+	{ "unaligned", t_unaligned },
+	{ "splits", t_splits },
+	{ "random_small", t_random_small },
+	{ "random_spp1", t_random_spp1 },
+	{ "random_ipad", t_random_ipad },
+	{ "gc_fill", t_gc_fill },
+	{ "anchor_pingpong", t_anchor_pingpong },
+	{ "torn_tail", t_torn_tail },
+	{ "reuse_before_sync", t_reuse_before_sync },
+	{ "stale_log_page", t_stale_log_page },
+	{ "torn_contents", t_torn_contents },
+	{ "bad_blocks", t_bad_blocks },
+	{ "read_errors", t_read_errors },
+	{ "wear", t_wear },
+	{ "crash_sweep_small", t_crash_sweep_small },
+	{ "crash_sweep_spp1", t_crash_sweep_spp1 },
+	{ "crash_sweep_mount", t_crash_sweep_mount },
+	{ "crash_long_small", t_crash_long_small },
+	{ "crash_long_spp1", t_crash_long_spp1 },
+};
+
+int main(int argc, char **argv)
+{
+	unsigned int i, run = 0, failed = 0;
+	struct timespec t0, t1;
+
+	if (getenv("FTL_TRACE"))
+		trace = fopen(getenv("FTL_TRACE"), "w");
+	if (getenv("FTL_VERBOSE"))
+		ftl_user_verbose = atoi(getenv("FTL_VERBOSE"));
+	for (i = 0; i < ARRAY_SIZE(tests); i++) {
+		int a, sel = argc < 2;
+		unsigned long before = n_fail;
+
+		for (a = 1; a < argc; a++)
+			if (!strcmp(argv[a], tests[i].name))
+				sel = 1;
+		if (!sel)
+			continue;
+		cur_test = tests[i].name;
+		ftl_user_warnings = 0;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		fprintf(stderr, "[ RUN  ] %s\n", cur_test);
+		tests[i].fn();
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		run++;
+		if (n_fail != before || ftl_user_warnings) {
+			failed++;
+			fprintf(stderr, "[ FAIL ] %s (%lu warnings)\n", cur_test,
+				ftl_user_warnings);
+		} else {
+			fprintf(stderr, "[  OK  ] %s (%.2fs)\n", cur_test,
+				(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+		}
+	}
+	fprintf(stderr, "%u tests, %u failed, %lu checks\n", run, failed, n_checks);
+	return failed ? 1 : 0;
+}
