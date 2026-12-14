@@ -11,7 +11,10 @@
  *   1. DFU (0x1227) with PWND in serial   -> boot_pwned(ibss) -> waits for iBSS re-enum
  *   2. DFU (0x1227) without SRTG (iBSS)   -> send_dfu(ibec) + UFD/CRC + USB bus reset
  *   3. Recovery (0x1280..0x1283) within 60 s of step 2 (= our iBEC)
- *                                         -> send_recovery(bundle), pause 1 s, send_recovery(loader)
+ *                                         -> send_recovery(bundle), pause 1 s, send_recovery(loader);
+ *                                            loader identical to bundle (m1n1-stage1) is NOT sent
+ *                                            again: iBEC autogo already jumped to it and stays on
+ *                                            USB, unresponsive, until Linux takes the controller
  *
  * Boot flow (this is Slot 1; Slot 0 = 8942_chained pwns stock DFU, then jumps here):
  *   - After step 3 the boot is PENDING. A non-Apple USB device (the Linux gadget,
@@ -56,6 +59,7 @@
 
 #include "sha256.h"
 #include "store.h"
+#include "p105_blackbox.h"
 
 #define LED_PIN           25
 
@@ -170,6 +174,7 @@ static void pump_ms(uint32_t ms)
 	absolute_time_t end = make_timeout_time_ms(ms);
 	while (!time_reached(end)) {
 		tuh_task();
+		bb_poll();
 		tight_loop_contents();
 	}
 }
@@ -624,6 +629,19 @@ static bool stage_recovery_boot(uint8_t daddr, uint16_t pid, bool use_fallback)
 	if (!recovery_send_blob(daddr, "bundle", bundle, bundle_len, &ep4_pid))
 		return false;
 
+	/*
+	 * m1n1-stage1 stores carry the same image as bundle and loader. iBEC autogo
+	 * jumps to it after the first upload but leaves the USB controller attached
+	 * and silent until Linux takes it over (~20 s later). Sending it again only
+	 * times out a control transfer, which used to leave TinyUSB's EP0 armed: the
+	 * Linux gadget's enumeration then hit "ep 80 was already available" and the
+	 * Pico froze (black-box log, 2026-12-14).
+	 */
+	if (loader_len == bundle_len && memcmp(loader, bundle, bundle_len) == 0) {
+		printf("[stage3] loader == bundle: iBEC autogo already launched it, not sending it twice\n");
+		return true;
+	}
+
 	pump_ms(1000);
 
 	if (!g_mounted) {
@@ -636,11 +654,38 @@ static bool stage_recovery_boot(uint8_t daddr, uint16_t pid, bool use_fallback)
 			printf("[stage3] iBEC left USB during loader (autogo launched Linux!)\n");
 			return true;
 		}
-		return false;
+		/* The bundle went through; an unanswered loader most likely means autogo
+		 * already ran. Track it as a boot: the 90 s Linux check decides. */
+		printf("[stage3] loader not answered after a good bundle: treating as launched\n");
+		return true;
 	}
 
 	printf("[stage3] boot chain complete! iBEC autogo should launch Linux.\n");
 	return true;
+}
+
+/* A device is on the port (SIE line state), whether or not TinyUSB mounted it. */
+static bool usb_line_attached(void)
+{
+	return (usb_hw->sie_status & USB_SIE_STATUS_SPEED_BITS) != 0u;
+}
+
+/*
+ * Restart the USB host stack with nothing attached. A control transfer that a
+ * device never answers (iBEC after its autogo jump, an iPad reset mid-transfer)
+ * stays armed in TinyUSB's RP2040 HCD, and the next enumeration then panics
+ * ("ep 80 was already available"). tuh_init() resets the controller and DPRAM.
+ */
+static void usb_host_reinit(const char *why)
+{
+	printf("[usb] host re-init (%s)\n", why);
+	tuh_deinit(0);
+	g_mounted = false;
+	g_daddr = 0;
+	g_vid = 0;
+	g_pid = 0;
+	sleep_ms(20);
+	tuh_init(0);
 }
 
 /* ======================================================================
@@ -725,6 +770,7 @@ int main(void)
 	gpio_put(LED_PIN, 0);
 
 	stdio_uart_init();
+	bb_init();
 	printf("\n== p105_uploader (RP2040 USB Host) built " __DATE__ " " __TIME__ "\n");
 	printf("[boot] Slot 1 start: %s loader, %lu Slot 0 hop(s) without a Recovery upload\n",
 	       use_fallback ? "FALLBACK" : "primary", (unsigned long)hops);
@@ -748,8 +794,36 @@ int main(void)
 	bool hop_blocked = false;	/* loop guard tripped, until a power cycle */
 	uint8_t handled_daddr = 0;
 
+	bool line_was_attached = false;
+	absolute_time_t detached_at = nil_time;
+	absolute_time_t hb_at = get_absolute_time();
+
 	for (;;) {
 		tuh_task();
+		bb_poll();
+
+		/* Whatever was on the port is gone (even if it never mounted): start the
+		 * next enumeration from a clean controller, never from stale EP0 state. */
+		bool line = usb_line_attached();
+		if (line_was_attached && !line)
+			detached_at = get_absolute_time();
+		if (line)
+			detached_at = nil_time;
+		line_was_attached = line;
+		if (!is_nil_time(detached_at) &&
+		    absolute_time_diff_us(detached_at, get_absolute_time()) > 100000) {
+			detached_at = nil_time;
+			usb_host_reinit("device detached");
+			handled_daddr = 0;
+			continue;
+		}
+
+		if (absolute_time_diff_us(hb_at, get_absolute_time()) > 60000000) {
+			hb_at = get_absolute_time();
+			printf("[hb] t=%lus state=%d mounted=%d %04x:%04x handled=%u err=%d\n",
+			       (unsigned long)(to_ms_since_boot(hb_at) / 1000u), (int)state, g_mounted,
+			       g_vid, g_pid, handled_daddr, pico_error);
+		}
 
 		if (state == BOOT_PENDING && !time_within(pending_since, BOOT_PENDING_US)) {
 			printf("[boot] no Linux USB gadget within 90 s of the upload: boot FAILED"
@@ -818,6 +892,7 @@ int main(void)
 					watchdog_hw->scratch[0] = FALLBACK_MAGIC;
 					watchdog_hw->scratch[1] = ~FALLBACK_MAGIC;
 				}
+				bb_flush_now();
 				watchdog_reboot(0, 0, 1);
 				for (;;)
 					tight_loop_contents();
