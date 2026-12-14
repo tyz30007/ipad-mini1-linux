@@ -34,6 +34,8 @@ struct ftl_sim {
 	s64 cut_after;		/* program/erase ops until the cut, -1 = never */
 	u32 fail_prog_page;	/* next program of this page fails */
 	u32 fail_erase_blk;	/* next erase of this block fails */
+	bool fail_erase_all;	/* wedged controller: every erase fails, the
+				 * blocks themselves are fine */
 	u32 ecc_page;		/* reads of this page: -EBADMSG */
 	u32 flip_page;		/* reads of this page: corrected (returns 1) */
 	u32 fail_prog_every;	/* every Nth program fails (0 = never) */

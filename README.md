@@ -12,10 +12,10 @@ are kept in RAM and in a small append-only log, and are folded into the tree
 in sorted batches. A power cut at any moment loses nothing that was flushed.
 
 **Status:** built and tested on the simulator (userspace, x86-64 and ARMv7
-under qemu) and as kernel modules in a KVM guest running this PC's kernel.
-It cross-builds for the iPad's own kernel tree (`stage4/real-slim`, 6.12,
-build #47, vermagic matches). **It has not run on the iPad.** Every NAND write
-there needs a separate go-ahead (see "Getting onto the iPad").
+under qemu), as kernel modules in a KVM guest running this PC's kernel, and
+**on the iPad itself** (its own 6.12 kernel, build #47) with a RAM-backed
+simulated NAND of the iPad's real SLC geometry. It has not written the iPad's
+NAND: that needs a separate go-ahead (see "Getting onto the iPad").
 
 ## Files
 
@@ -97,6 +97,12 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
   their paths into the next sweep. Allocation always takes the least-worn free
   block (dynamic wear levelling); idle maintenance moves cold data whose
   block lags the most-worn one (static wear levelling).
+* **Bad blocks.** A program failure retires the block (its data is moved by
+  GC first). A failed erase only makes the block a suspect: it is marked bad
+  on flash once a later erase succeeds, proving the device works. Three
+  failures in a row mean the device or controller, not the blocks (a PPN
+  wedged until a reset, a dead supply): the FTL goes read-only and marks
+  nothing, so a controller fault can never burn good blocks for good.
 * **Erase safety (the rule everything hangs on).** A data block is released
   only after the log entries that emptied it are durable. A node block is
   released only after the commit that superseded its nodes. Released blocks
@@ -150,10 +156,10 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
 
 ## Tests and results (2026-12-15)
 
-`make test` (x86-64, ASan + UBSan + LeakSanitizer): **22 tests, 0 failed,
+`make test` (x86-64, ASan + UBSan + LeakSanitizer): **23 tests, 0 failed,
 ~12.6 M checks**. `make test-arm` runs the same harness as an ARMv7 static
-binary under qemu-arm (Cortex-A9 model). For the 17 deterministic tests the
-op-by-op NAND trace (941,924 reads/programs/erases, each with the CRC of the
+binary under qemu-arm (Cortex-A9 model). For the 18 deterministic tests the
+op-by-op NAND trace (946,578 reads/programs/erases, each with the CRC of the
 data) is byte-identical between x86-64 and ARMv7.
 
 Every test checks: data (each sector carries its lba and a version, so
@@ -170,17 +176,19 @@ out-of-order program, program after torn erase) and zero WARNs.
 | torn_tail, torn_contents | torn log page (header intact, CRC catches it); torn superblock falls back |
 | reuse_before_sync | emptied block reused before its overwrites were durable, then cut |
 | stale_log_page | CRC-valid page that doesn't continue the chain ends replay |
-| bad_blocks, read_errors | factory bad blocks incl. block 0, 8 program failures, erase failure, ECC-corrected → scrub, uncorrectable → -EIO |
+| bad_blocks, read_errors | factory bad blocks incl. block 0, 8 program failures, erase failure (marked once another erase works), ECC-corrected → scrub, uncorrectable → -EIO |
+| wedged_erase | every erase fails: read-only after 3, **no block marked bad**; fine again on the next mount |
 | dma_rules, unaligned | stack/heap/misaligned/overrun buffers refused; parsing at offsets 0–7 |
 | anchor_pingpong, wear | 100 commits over both anchors; static WL keeps erase counts within 84..92 after 54 k hot writes |
 | crash_sweep_* | **power cut at every one of 1,645 / 2,921 NAND operations** of a workload with commits, GC (data and node), log block switches and an anchor switch; torn op lands nothing, part or all |
 | crash_sweep_mount | as above plus a second cut during the recovery mount |
 | crash_long_* | 300 cuts each on one volume without reformatting |
 
-**Mutation testing** (`make mutate`): 12 deliberately re-introduced bugs
+**Mutation testing** (`make mutate`): 14 deliberately re-introduced bugs
 (erase before log sync, trusting torn or stale log pages, logging before
 programming, no anchor switch after mount, count drift, GC resurrecting old
-data, ...); the suite must fail on each: **12/12 caught**. The first round
+data, marking bad on the first failed erase, never marking it, ...); the suite
+must fail on each: **14/14 caught**. The first round
 caught 9/15. Two misses were real test gaps, now closed by
 `reuse_before_sync` and `stale_log_page`. Two were equivalent mutations (the
 B-tree routing clamps, so they only cost work) and were dropped. Two GC
@@ -192,11 +200,37 @@ random, which is why `torn_contents` exists.
 touched): on `cowftl_simmtd` shaped like the iPad (16 KiB pages, 64-page
 blocks, 4 KiB sectors): ext4 round trip, detach/attach + e2fsck, fio random
 4K writes at QD16 with crc32c verify (again after re-attach), 4 concurrent fio
-jobs, blkdiscard → zeroes. Then **20 power cuts under ext4**, each one
+jobs, blkdiscard → zeroes, a wedged controller (every erase fails: read-only,
+nothing marked bad, fsync'd data intact after re-attach). Then **20 power
+cuts under ext4**, each one
 checked: the cut fired, the FTL recovered, exact accounting, ext4 journal
 replay, `e2fsck -fn` clean, every file synced before any cut still matches its
 sha256. Same on the kernel's own `nandsim` (2 KiB pages, OOB, ECC). No
-WARN/BUG/hung task. Result: see `build/vm-results/guest.log`.
+WARN/BUG/hung task in a kernel log that is checked not to have wrapped.
+Result: **135/135**, see `build/vm-results/guest.log`.
+
+**On the iPad** (`tests/ipad-run.sh`, 2026-12-15, kernel #47, nothing written
+to NAND): `cowftl_simmtd` in RAM with the real SLC geometry (16 KiB pages,
+128-page blocks, 48 blocks = 96 MiB, 31 MiB disk), cowftl on top, files in
+tmpfs. The script refuses to load cowftl unless the simulated device exists
+and is not `mtd0` (the UBI root). Result of the final run: **229/229**:
+format/attach, 16 MiB O_DIRECT round trip, ext4 + detach/attach + `e2fsck`,
+discard, the wedged-controller check, and **40 power cuts under ext4** (all
+fired; 10 forced at 85% full), each followed by recovery (attach 0.02–0.05 s
+on the A5 with up to 5,007 log entries to replay), exact accounting, journal
+replay, a clean `e2fsck -fn` and every synced file matching its sha256. Zero
+NAND rule violations, zero kernel alignment fixups (`/proc/cpu/alignment`),
+no WARN/BUG/Oops in the run's complete kernel log (followed via `/dev/kmsg`,
+sequence numbers gap-free, because the ring buffer wraps during a run). The
+UBI root hashed identically (14,090 files) before and after.
+
+That run is also where the bad-block rule above came from. The first iPad run
+logged two "block N marked bad" per cut: after the cut every erase failed, and
+the FTL marked two good blocks bad before its three-strikes rule went
+read-only. In the simulator those marks were RAM-only, but on real NAND a
+wedged controller would have burnt good blocks. The fix, a test, two
+mutations and a wedged-controller switch (`fail_erase_all`) on
+`cowftl_simmtd` followed; the final iPad run logged no marks.
 
 **Numbers** (`build/ftl_bench`, simulator, 16 KiB pages, 128-page SLC blocks,
 512 MiB, memdelta_max 16384; WA = NAND bytes programmed / user bytes, random
@@ -229,6 +263,11 @@ make callgraph     # ARM call graph: no recursion + worst-case stack
 make mutate        # mutation testing
 ```
 
+On the iPad (RAM only): copy `build/kmod-arm/*.ko` and `tests/ipad-run.sh` to
+`/tmp/cowftl/` (tmpfs), run `CUTS=40 setsid sh /tmp/cowftl/ipad-run.sh
+</dev/null >/dev/null 2>&1 &` and read `/tmp/cowftl/run.log`. 96 MiB of RAM
+while it runs.
+
 Kernel use: `insmod cowftl.ko mtd=<name|number> [format=<same name>]`.
 Without a volume and without `format=` repeating the MTD name, it refuses to
 touch the device. `/sys/kernel/debug/cowftl/{stats,check}` (`check` runs the
@@ -252,6 +291,7 @@ reserve). Ways to run it there, least invasive first:
    can expose a dedicated range. That is a partition-layout change on the
    only system the iPad has: a separate, explicit decision.
 
-Before either: `make kmod-arm` for the exact deployed kernel, and the
-`cowftl_simmtd` power-cut run on the iPad itself (RAM only, no NAND writes) to
-exercise the ARM kernel build of the code.
+Done before either: the ARM kernel build of the code on the iPad's own kernel
+with RAM-backed NAND (above). What that cannot show is the real controller:
+apple_ppn's timing, its error statuses (0x42 scrub, 0x61, 0x51 after an
+abandoned write) as cowftl sees them through apple_mtd, and real power loss.

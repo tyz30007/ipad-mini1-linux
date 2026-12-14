@@ -11,6 +11,12 @@
  *   ...    # after N more program/erase ops the medium tears that op and dies
  *   echo 1 > /sys/module/cowftl_simmtd/parameters/power_on    # restore
  *   cat /sys/module/cowftl_simmtd/parameters/violations       # must be 0
+ *   echo 1 > .../fail_erase_all  # wedged controller: every erase fails
+ *   cat .../bad_blocks           # blocks marked bad on this medium
+ *
+ * The callback parameters work on the loaded medium only (sysfs); given on
+ * the insmod command line they are refused (-ENODEV) instead of touching a
+ * medium that does not exist yet.
  *
  * The medium survives rmmod/insmod of cowftl (it lives in this module).
  */
@@ -40,6 +46,8 @@ static int cut_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
+	if (!sim)
+		return -ENODEV;
 	mutex_lock(&sim_lock);
 	ftl_sim_cut_after(sim, n);
 	mutex_unlock(&sim_lock);
@@ -49,6 +57,8 @@ static int cut_set(const char *val, const struct kernel_param *kp)
 
 static int cut_get(char *buf, const struct kernel_param *kp)
 {
+	if (!sim)
+		return -ENODEV;
 	return sysfs_emit(buf, "%lld dead=%d\n", (long long)sim->cut_after, sim->dead);
 }
 
@@ -57,6 +67,8 @@ module_param_cb(cut_after, &cut_ops, NULL, 0644);
 
 static int power_set(const char *val, const struct kernel_param *kp)
 {
+	if (!sim)
+		return -ENODEV;
 	mutex_lock(&sim_lock);
 	ftl_sim_power_on(sim);
 	mutex_unlock(&sim_lock);
@@ -69,6 +81,8 @@ module_param_cb(power_on, &power_ops, NULL, 0200);
 
 static int viol_get(char *buf, const struct kernel_param *kp)
 {
+	if (!sim)
+		return -ENODEV;
 	return sysfs_emit(buf, "%llu\n", (unsigned long long)sim->violations);
 }
 
@@ -77,11 +91,56 @@ module_param_cb(violations, &viol_ops, NULL, 0444);
 
 static int ops_get(char *buf, const struct kernel_param *kp)
 {
+	if (!sim)
+		return -ENODEV;
 	return sysfs_emit(buf, "%llu\n", (unsigned long long)sim->ops);
 }
 
 static const struct kernel_param_ops ops_ops = { .get = ops_get };
 module_param_cb(ops, &ops_ops, NULL, 0444);
+
+static int wedge_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (!sim)
+		return -ENODEV;
+	mutex_lock(&sim_lock);
+	sim->fail_erase_all = on;
+	mutex_unlock(&sim_lock);
+	pr_notice("cowftl_simmtd: %s\n",
+		  on ? "every erase fails (wedged controller)" : "erases work again");
+	return 0;
+}
+
+static int wedge_get(char *buf, const struct kernel_param *kp)
+{
+	if (!sim)
+		return -ENODEV;
+	return sysfs_emit(buf, "%d\n", sim->fail_erase_all);
+}
+
+static const struct kernel_param_ops wedge_ops = { .set = wedge_set, .get = wedge_get };
+module_param_cb(fail_erase_all, &wedge_ops, NULL, 0644);
+
+static int bad_get(char *buf, const struct kernel_param *kp)
+{
+	u32 i, n = 0;
+
+	if (!sim)
+		return -ENODEV;
+	mutex_lock(&sim_lock);
+	for (i = 0; i < sim->nblocks; i++)
+		n += sim->bad[i];
+	mutex_unlock(&sim_lock);
+	return sysfs_emit(buf, "%u\n", n);
+}
+
+static const struct kernel_param_ops bad_ops = { .get = bad_get };
+module_param_cb(bad_blocks, &bad_ops, NULL, 0444);
 
 static int simmtd_read(struct mtd_info *mtd, loff_t from, size_t len,
 		       size_t *retlen, u_char *buf)

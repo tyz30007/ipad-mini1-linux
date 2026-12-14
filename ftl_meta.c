@@ -137,11 +137,19 @@ static void blk_mark_bad(struct ftl *ftl, u32 blk)
 	pr_warn("block %u marked bad\n", blk);
 }
 
-/* Allocate (and erase) the free block with the lowest erase count. */
+/*
+ * Allocate (and erase) the free block with the lowest erase count.
+ *
+ * A failed erase only makes the block a suspect. It is marked bad on flash
+ * once a later erase succeeds, which shows the device itself works. Three
+ * failures in a row are the device or controller (e.g. wedged until a
+ * reset), not the blocks: go read-only and mark nothing, so a controller
+ * fault never turns good blocks bad for good.
+ */
 int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
 		  u32 *out)
 {
-	u32 b, best, failures = 0;
+	u32 b, best, i, failures = 0, suspect[3];
 	int ret;
 
 	for (;;) {
@@ -161,20 +169,21 @@ int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
 		ret = ftl_nand_erase(ftl, best);
 		if (ret) {
 			ftl->stats.erase_fail++;
-			/*
-			 * One failed erase is a worn block. Several in a row is the
-			 * device or controller failing: stop before every free
-			 * block gets marked bad.
-			 */
-			if (++failures >= 3) {
-				ftl->bi[best].state = FTL_BS_FREE;
-				ftl->nfree++;
+			ftl->bi[best].state = FTL_BS_BAD;	/* RAM only, for now */
+			suspect[failures++] = best;
+			if (failures == ARRAY_SIZE(suspect)) {
+				for (i = 0; i < failures; i++) {
+					ftl->bi[suspect[i]].state = FTL_BS_FREE;
+					ftl->nfree++;
+				}
 				ftl_set_ro(ftl, ret, "repeated erase");
 				return ret;
 			}
-			blk_mark_bad(ftl, best);
 			continue;
 		}
+		/* this erase worked, so the earlier failures were the blocks */
+		for (i = 0; i < failures; i++)
+			blk_mark_bad(ftl, suspect[i]);
 		ftl->bi[best].state = state;
 		ftl->bi[best].kind = kind;
 		ftl->bi[best].valid = 0;

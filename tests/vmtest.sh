@@ -55,7 +55,7 @@ chmod +x "$R/init"
 timeout 2400 qemu-system-x86_64 \
     -enable-kvm -cpu host -smp 2 -m 2048 -nographic -no-reboot \
     -kernel "$KDIR/vmlinuz" -initrd "$WORK/initramfs.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 loglevel=4 GUEST_SCRIPT=$HERE/vm-guest.sh COWFTL_SRC=$ROOT/build/kmod-host CUTS=${1:-10}" \
+    -append "console=ttyS0 rdinit=/init panic=-1 loglevel=4 log_buf_len=16M GUEST_SCRIPT=$HERE/vm-guest.sh COWFTL_SRC=$ROOT/build/kmod-host CUTS=${1:-10}" \
     -virtfs local,path=/,mount_tag=hostroot,security_model=none,readonly=on,multidevs=remap \
     -virtfs local,path="$OUT",mount_tag=out,security_model=none,multidevs=remap \
     > "$OUT/console.log" 2>&1 || true

@@ -85,6 +85,26 @@ check "discarded device reads zero" cmp -n $((32 << 20)) /dev/cowftl0 /dev/zero
 check "accounting after discard" ftl_check
 stats
 
+# ---- 4b. wedged controller: every erase fails, nothing may be marked bad --------
+# (conv=fsync: only flushed writes are promised to survive a failure)
+head -c $((4 << 20)) /dev/urandom > /tmp/a
+check "write 4 MiB + fsync before the wedge" \
+    dd if=/tmp/a of=/dev/cowftl0 bs=256k oflag=direct conv=fsync status=none
+n0=$(dmesg | wc -l)
+echo 1 > $SIMP/fail_erase_all
+check "writes fail once every erase fails" bash -c \
+    "! dd if=/dev/urandom of=/dev/cowftl0 bs=256k seek=16 count=64 oflag=direct conv=fsync status=none 2>/dev/null"
+check "wedged erases: FTL went read-only" \
+    bash -c "dmesg | tail -n +$((n0 + 1)) | grep -q 'going read-only after repeated erase'"
+check "wedged erases: no block marked bad" test "$(cat $SIMP/bad_blocks)" = 0
+echo 0 > $SIMP/fail_erase_all
+check "detach the read-only volume" rmmod cowftl
+check "attach once erases work again" load_ftl mtd=cowftl-sim
+check "data written before the wedge is intact" \
+    bash -c "dd if=/dev/cowftl0 bs=256k count=16 iflag=direct status=none | cmp -s - /tmp/a"
+check "accounting after the wedge" ftl_check
+check "still no block marked bad" test "$(cat $SIMP/bad_blocks)" = 0
+
 # ---- 5. power cuts under ext4 -----------------------------------------------------
 # Files are recorded as "synced" only after syncfs() succeeded. After each cut
 # the FTL must recover, ext4 must replay its journal and fsck clean, and every
@@ -164,6 +184,8 @@ else
     fail "modprobe nandsim"
 fi
 
+check "kernel log complete (ring buffer did not wrap)" \
+    bash -c "dmesg | head -1 | grep -qE '^\[ *0\.000000\]'"
 check "no WARN/BUG/hung task in dmesg" no_kernel_warnings
 dmesg > /out/dmesg.txt
 echo "SUMMARY pass=$P fail=$F"

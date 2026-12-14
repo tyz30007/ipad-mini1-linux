@@ -826,6 +826,7 @@ static int t_bad_blocks(void)
 	for (i = 0; i < e.geo.nblocks; i++)
 		bad += e.sim->bad[i];
 	CHECK(bad >= 3 + 8, "only %u bad blocks", bad);
+	CHECK(e.sim->bad[60], "the failed erase of block 60 was marked once another erase worked");
 	CHECK(e.ftl->stats.prog_fail == 8, "prog failures %llu",
 	      (unsigned long long)e.ftl->stats.prog_fail);
 	fprintf(stderr, "  bad blocks: %u bad after %llu program failures\n", bad,
@@ -833,6 +834,50 @@ static int t_bad_blocks(void)
 	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
 	CHECK(verify_all(&e) == 0, "verify after remount");
 	CHECK(check_structure(&e) == 0, "structure after remount");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * A controller that fails every erase (wedged until a reset) must not get good
+ * blocks marked bad: the FTL goes read-only and marks nothing, and the next
+ * mount on a working controller has every block back.
+ */
+static int t_wedged_erase(void)
+{
+	struct ftl_params par = { .memdelta_max = 256 };
+	struct env e;
+	u32 i, bad = 0;
+	int r = 0;
+
+	CHECK(env_init(&e, 2048, 32, 64, 2048, &par, 15) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec / 2; i++)
+		CHECK(op_write(&e, i) == 0, "fill");
+	CHECK(op_flush(&e) == 0, "flush");
+	e.sim->fail_erase_all = true;
+	for (i = 0; i < 4 * e.nsec && !r; i++)
+		r = op_write(&e, rnd_below(e.nsec));
+	CHECK(r != 0 && e.ftl->ro, "read-only after a wedged erase (r %d after %u writes)",
+	      r, i);
+	CHECK(e.ftl->stats.erase_fail == 3, "%llu erase failures",
+	      (unsigned long long)e.ftl->stats.erase_fail);
+	for (i = 0; i < e.geo.nblocks; i++)
+		bad += e.sim->bad[i];
+	CHECK(bad == 0, "%u good blocks marked bad by a wedged controller", bad);
+	e.sim->fail_erase_all = false;
+	do_crash(&e);
+	CHECK(do_mount(&e) == 0, "mount once the controller works again");
+	CHECK(verify_crash(&e) == 0, "crash model");
+	CHECK(check_structure(&e) == 0, "structure");
+	for (i = 0; i < 2 * e.nsec; i++)
+		CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "write after recovery");
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	for (i = 0, bad = 0; i < e.geo.nblocks; i++)
+		bad += e.sim->bad[i];
+	CHECK(bad == 0, "%u blocks bad after recovery", bad);
 	env_free(&e);
 	return 0;
 }
@@ -1235,6 +1280,7 @@ static const struct tdef tests[] = {
 	{ "stale_log_page", t_stale_log_page },
 	{ "torn_contents", t_torn_contents },
 	{ "bad_blocks", t_bad_blocks },
+	{ "wedged_erase", t_wedged_erase },
 	{ "read_errors", t_read_errors },
 	{ "wear", t_wear },
 	{ "crash_sweep_small", t_crash_sweep_small },

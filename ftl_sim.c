@@ -208,6 +208,8 @@ static int sim_erase(void *ctx, u32 blk)
 		sim_violation(sim, "erase of a bad block", blk);
 		return -EIO;
 	}
+	if (sim->fail_erase_all)
+		return -EIO;
 	if (sim_cut_now(sim)) {
 		/* some pages erased, some not: unusable until erased again */
 		for (i = 0; i < sim->ppb; i++) {

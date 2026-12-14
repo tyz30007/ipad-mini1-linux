@@ -20,7 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRCS = ["ftl_delta.c", "ftl_btree.c", "ftl_meta.c", "ftl_io.c", "ftl_sim.c",
         "user/kcompat.c", "tests/ftl_test.c"]
 TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
-         "stale_log_page", "torn_contents", "gc_fill", "crash_sweep_small", "crash_long_spp1"]
+         "stale_log_page", "torn_contents", "bad_blocks", "wedged_erase", "gc_fill", "crash_sweep_small", "crash_long_spp1"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -71,6 +71,14 @@ MUTATIONS = {
         "",
         "GC resurrects overwritten or trimmed data",
         ("ftl_io.c", "\t\t\tif (cur != s->slot[i].old_ppa)\n\t\t\t\tcontinue;", "")),
+    "erase-fail-marks-at-once": ("ftl_meta.c",
+        "\t\t\tsuspect[failures++] = best;\n",
+        "\t\t\tsuspect[failures++] = best;\n\t\t\tblk_mark_bad(ftl, best);\n",
+        "a wedged controller turns good blocks bad for good"),
+    "erase-fail-never-marked": ("ftl_meta.c",
+        "\t\tfor (i = 0; i < failures; i++)\n\t\t\tblk_mark_bad(ftl, suspect[i]);\n",
+        "",
+        "a block whose erase failed stays in use"),
     "summary-ignored-lba-check": ("ftl_io.c",
         "\t\ts->p2l[idx] = lba;",
         "\t\ts->p2l[idx] = (lba + 1) % ftl->user_sectors;",
