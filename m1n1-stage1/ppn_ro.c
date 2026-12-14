@@ -367,7 +367,9 @@ static int set_power_async(unsigned int bus)
 
 int ppn_ro_init(struct ppn_ro_geo *geo)
 {
-	uint8_t id[8], param[512];
+	/* read as uint32_t below and by read_id(): must be word aligned */
+	uint8_t id[8] __attribute__((aligned(4)));
+	uint8_t param[512] __attribute__((aligned(4)));
 	uint8_t st = 0;
 	unsigned int n;
 
