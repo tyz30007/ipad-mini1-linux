@@ -18,7 +18,8 @@ the iPad** with a RAM-backed simulated NAND of its real SLC geometry, and
 (256 MiB) split off the UBI root with `apple_ftl.mtd_raw=128`, 126/126 checks
 including 20 power cuts (see "On the iPad's real NAND"). Format v2 (extents,
 wear levelling under load) on kernel #49, 2026-12-16: RAM run 229/229, real
-NAND 126/126.
+NAND 126/126. Since kernel #50 (2026-12-17) the iPad loads it at every boot
+(see "Installed on the iPad").
 
 ## Files
 
