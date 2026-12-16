@@ -1,0 +1,12 @@
+build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+*.ci
+Module.symvers
+modules.order
+.tmp_versions/
+__pycache__/
