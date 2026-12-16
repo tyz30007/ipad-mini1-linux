@@ -121,9 +121,10 @@ callgraph:
 mutate:
 	./tests/mutate.py
 
-# The power-loss harness's own refusals (PC only, no iPad).
+# The power-loss harness's own refusals and the boot hook's decisions (PC only, no iPad).
 test-harness:
 	./tests/pl_harness_test.sh
+	./tests/boot_hook_test.sh
 
 clean:
 	rm -rf $(BUILD)

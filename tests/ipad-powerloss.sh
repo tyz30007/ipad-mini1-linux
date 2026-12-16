@@ -149,7 +149,13 @@ write)
 verify)
     L=$2
     grep -q " $MNT " /proc/mounts && umount $MNT
-    grep -q '^cowftl ' /proc/modules && rmmod cowftl
+    if grep -q '^cowftl ' /proc/modules; then
+        # attached before this verify: by cowftl-boot at boot (power-loss
+        # rounds want /etc/cascadia/cowftl.off), or by the round itself
+        [ -s /tmp/cowftl-boot.log ] && sed 's/^/BOOT_ATTACH /' /tmp/cowftl-boot.log
+        echo "EARLIER_ATTACH $(st)"
+        rmmod cowftl
+    fi
     n0=$(dmesg | wc -l)
     t0=$(cut -d' ' -f1 /proc/uptime)
     if ! load mtd=apple-nand-raw; then

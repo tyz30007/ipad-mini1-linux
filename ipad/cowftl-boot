@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# cowftl-boot - attach cowftl to the iPad's raw NAND split at boot.
+#
+# Run in the background at every boot by the kernel image's stage2
+# (ipad/p105-stage2-cowftl-hook.patch, in the initramfs from kernel #50) as
+# /usr/local/sbin/cowftl-boot, logging to /tmp/cowftl-boot.log. Installed by
+# ipad/install-ipad.sh. It only loads the module (the volume shows up as
+# /dev/cowftl0); it mounts nothing.
+#
+# It does nothing, and says why, when:
+#   - /etc/cascadia/cowftl.off exists (e.g. for power-loss rounds, whose
+#     verify must do the first attach after a cut itself);
+#   - the kernel has no "apple-nand-raw" (booted without apple_ftl.mtd_raw=N);
+#   - the running kernel is not the one the module was installed for
+#     (uname -v differs from cowftl.kernel next to the module: rebuild);
+#   - cowftl is already loaded.
+# The module itself refuses the UBI root and the boot slot, and never
+# formats: a raw part without a cowftl volume just fails the attach.
+# Paths can be moved for tests: COWFTL_ROOT (default /), COWFTL_UNAME_V.
+R=${COWFTL_ROOT:-}
+KREL=$(uname -r)
+KVER=${COWFTL_UNAME_V:-$(uname -v)}
+DIR=$R/lib/modules/$KREL/extra
+KO=$DIR/cowftl.ko
+CONF=$R/etc/cascadia/cowftl.conf
+OPTS="mtd=apple-nand-raw"
+[ -r "$CONF" ] && . "$CONF"	# may set OPTS (module parameters)
+
+say() { echo "cowftl-boot: $*"; [ -w /dev/kmsg ] && [ -z "$R" ] && echo "cowftl-boot: $*" > /dev/kmsg; }
+
+if [ -e "$R/etc/cascadia/cowftl.off" ]; then
+    say "off ($R/etc/cascadia/cowftl.off): not loading"; exit 0
+fi
+if ! grep -q '"apple-nand-raw"$' "$R/proc/mtd" 2>/dev/null; then
+    say "no apple-nand-raw in /proc/mtd (boot without apple_ftl.mtd_raw=N): not loading"; exit 0
+fi
+if [ ! -f "$KO" ]; then
+    say "$KO missing: not loading"; exit 0
+fi
+if [ "$(cat "$DIR/cowftl.kernel" 2>/dev/null)" != "$KVER" ]; then
+    say "installed for kernel '$(cat "$DIR/cowftl.kernel" 2>/dev/null)', running '$KVER': rebuild and reinstall; not loading"
+    exit 0
+fi
+if grep -q '^cowftl ' "$R/proc/modules" 2>/dev/null; then
+    say "already loaded"; exit 0
+fi
+t0=$(cut -d' ' -f1 "$R/proc/uptime")
+# shellcheck disable=SC2086 # OPTS is a list of module parameters
+if insmod "$KO" $OPTS; then
+    t1=$(cut -d' ' -f1 "$R/proc/uptime")
+    say "attached ($OPTS) in $(echo "$t0 $t1" | awk '{printf "%.2f", $2 - $1}') s"
+    s=$R/sys/kernel/debug/cowftl/stats
+    [ -r "$s" ] && grep -E '^(volume|blocks|memdelta|replayed)' "$s" | sed 's/^/cowftl-boot: /'
+    exit 0
+fi
+say "insmod $KO $OPTS failed (see dmesg): not loaded"
+exit 1

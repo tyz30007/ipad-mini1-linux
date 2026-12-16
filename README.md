@@ -35,6 +35,7 @@ NAND 126/126.
 | `ftl_compat.h`, `user/` | the only kernel/userspace difference (shim for the test harness) |
 | `Kbuild` | `cowftl.ko`, `cowftl_simmtd.ko` |
 | `tests/` | harness, benchmark, mutation tester, call-graph checker, KVM bench |
+| `ipad/` | iPad install: `install-ipad.sh`, the boot script `cowftl-boot`, the Cascadia stage2 hook patch |
 
 The core (`ftl_delta/btree/meta/io/sim.c`) is the same C in the kernel and in
 the harness. There is no assembly: nothing here is CPU-bound enough to need it
@@ -312,7 +313,7 @@ make kmod-arm      # modules for stage4/real-slim  -> build/kmod-arm/ (tree moun
 make vmtest        # KVM bench (root-free)          tests/vmtest.sh N = N power cuts
 make callgraph     # ARM call graph: no recursion + worst-case stack
 make mutate        # mutation testing
-make test-harness  # the power-loss harness's refusals (record + verify order), PC only
+make test-harness  # power-loss harness refusals + cowftl-boot's decisions, PC only
 ```
 
 On the iPad (RAM only): copy `build/kmod-arm/*.ko` and `tests/ipad-run.sh` to
@@ -326,6 +327,47 @@ touch the device. `/sys/kernel/debug/cowftl/{stats,check}` (`check` runs the
 full tree + accounting check). Parameters: `memdelta_max`, `op_percent`
 (format), `sec_size` (format), `writeback_ms` (max age of unflushed writes),
 `ro`.
+
+## Installed on the iPad: loads at every boot (2026-12-17)
+
+cowftl is part of the iPad's system now: kernel #50 starts it at boot and
+`/dev/cowftl0` appears without anyone logging in. It only attaches the volume;
+nothing mounts it.
+
+* **Install / remove** from the PC: `ipad/install-ipad.sh` (or `uninstall`),
+  over ssh. It refuses a kernel the module wasn't built for (vermagic plus the
+  build number), copies each file as `FILE.new`, checks its sha256 on the iPad,
+  then renames it into place. Replaced files are kept in
+  `/root/predeploy-cowftl-DATE/`. It installs the module in
+  `/lib/modules/$(uname -r)/extra/` with `cowftl.kernel` (the `uname -v` it is
+  for), `/usr/local/sbin/cowftl-boot` and `/etc/cascadia/cowftl.conf`, and runs
+  depmod, so `modprobe cowftl mtd=apple-nand-raw` works too. Busybox depmod
+  needs a `modules.builtin`, which the installer creates. `FOR_KERNEL="#N ..."`
+  installs for a kernel that is in the boot slot but not booted yet.
+* **The boot hook is in the kernel image**, not on the root: stage 1 copies
+  its own `/sbin/p105-stage2` over the root's at every boot, so an edit to the
+  root's copy is gone after one reboot. `ipad/p105-stage2-cowftl-hook.patch`
+  (Cascadia branch `cowftl-raw`, commit b2c60a2) adds 9 lines to the image's
+  stage2. If `cowftl-boot` exists, stage2 starts it in the background. Without
+  the module files the hook does nothing.
+* **`cowftl-boot` loads nothing, and logs why, when:** the kernel is not
+  the one in `cowftl.kernel`, there is no `apple-nand-raw` split, the module is
+  missing or already loaded, or `/etc/cascadia/cowftl.off` exists. Create that
+  file before a power-loss series, whose verify must do the first attach after
+  a cut. Log: `/tmp/cowftl-boot.log`. PC test with a fake root:
+  `tests/boot_hook_test.sh`, 10/10.
+* **Verified on hardware:** kernel #50 = #49 plus only the hooked stage2. The
+  embedded initramfs was compared file by file with `realslim-rootfs`, and the
+  kernel sources are unchanged. #50 went into the boot slot first (slot dumps
+  before and after; the host simulator boots the new slot with #50 and gives
+  `BOOT:OTHER` with #49). A cold boot through the Pico came up on #50 from the
+  slot, and `cowftl-boot` attached the volume 25 s into the boot, in 0.17 s
+  with nothing to replay. Only then did #50 go into `/boot`, with `zImage.49`
+  kept, so the backup loader boots it too. The volume after the reboot:
+  `e2fsck -n` clean, 631 entries = round 34's verified `ON_DISK 631`.
+  `install-ipad.sh uninstall`, then `install`, ran on the iPad: the
+  uninstall made `modprobe` fail with "not found in modules.dep", and the
+  reinstall loaded the module again. RAM: about 4 MiB loaded.
 
 ## On the iPad's real NAND (2026-12-15)
 

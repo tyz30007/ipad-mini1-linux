@@ -23,6 +23,12 @@ CP=/sys/module/cowftl/parameters
 MNT=$D/mnt
 P=0
 F=0
+# cowftl-boot (ipad/) may have attached the raw part at boot: this run loads
+# its own module, so it needs cowftl unloaded first.
+if grep -q '^cowftl ' /proc/modules; then
+    echo "cowftl is loaded (cowftl-boot at boot?): rmmod cowftl first; touch /etc/cascadia/cowftl.off keeps it off across boots"
+    exit 1
+fi
 exec >> $D/run.log 2>&1
 
 pass() { echo "PASS $*"; P=$((P + 1)); }
