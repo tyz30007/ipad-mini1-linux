@@ -422,6 +422,7 @@ int ftl_commit(struct ftl *ftl);
 int ftl_gc_one(struct ftl *ftl);
 int ftl_gc_block(struct ftl *ftl, u32 victim);
 int ftl_wear_level(struct ftl *ftl, u32 spread);
+void ftl_wear_range(struct ftl *ftl, u32 *cold_blk, u32 *cold_ec, u32 *max_ec);
 int ftl_ensure_free(struct ftl *ftl);
 int ftl_geo_init(struct ftl_geo *geo, u32 page_size, u32 ppb, u32 nblocks,
 		 u32 sec_size);

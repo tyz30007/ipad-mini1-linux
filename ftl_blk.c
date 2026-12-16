@@ -389,7 +389,7 @@ static int stats_show(struct seq_file *m, void *v)
 	struct cowftl_dev *dev = m->private;
 	struct ftl *ftl = dev->ftl;
 	const struct ftl_stats *s = &ftl->stats;
-	u32 b, nbad = 0, ec_min = U32_MAX, ec_max = 0;
+	u32 b, nbad = 0, ec_min = U32_MAX, ec_max = 0, wear_blk, wear_cold, wear_hi;
 
 	mutex_lock(&ftl->lock);
 	for (b = 0; b < ftl->geo.nblocks; b++) {
@@ -423,8 +423,10 @@ static int stats_show(struct seq_file *m, void *v)
 		   s->replayed, s->log_barriers, s->scrub_marks, s->nc_hit, s->nc_miss);
 	seq_printf(m, "free-block markers %llu, bad blocks kept from the EC table %llu\n",
 		   s->prog_mark, s->bad_kept);
-	seq_printf(m, "wear levelling: %llu blocks moved, spread limit %u\n",
-		   s->wl_moves, ftl->par.wl_spread);
+	wear_cold = wear_hi = 0;
+	ftl_wear_range(ftl, &wear_blk, &wear_cold, &wear_hi);
+	seq_printf(m, "wear levelling: %llu blocks moved, spread limit %u, closed ec %u..%u\n",
+		   s->wl_moves, ftl->par.wl_spread, wear_cold, wear_hi);
 	mutex_unlock(&ftl->lock);
 	return 0;
 }

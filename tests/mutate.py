@@ -21,7 +21,8 @@ SRCS = ["ftl_delta.c", "ftl_btree.c", "ftl_meta.c", "ftl_io.c", "ftl_sim.c",
         "user/kcompat.c", "tests/ftl_test.c"]
 TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "stale_log_page", "torn_contents", "bad_blocks", "wedged_erase", "format_guards", "bad_persist", "gc_fill", "crash_sweep_small", "crash_long_spp1",
-         "extents", "wear_busy", "crash_sweep_wl"]
+         "extents", "wear_busy", "crash_sweep_wl", "wear_range", "wear_idle_stream",
+         "ec_after_crash", "ec_anchor", "ec_crash_long"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -128,6 +129,30 @@ MUTATIONS = {
         "\t\tret = ftl_blk_alloc_worn(ftl, FTL_BS_OPEN, FTL_BK_DATA, true, &s->blk);",
         "\t\tret = ftl_blk_alloc(ftl, FTL_BS_OPEN, FTL_BK_DATA, true, &s->blk);",
         "cold data lands on the least-worn block and is moved again and again"),
+    "wear-range-counts-open-blocks": ("ftl_meta.c",
+        "\t\tif (bi->state == FTL_BS_CLOSED && bi->kind != FTL_BK_NONE &&",
+        "\t\tif (bi->kind != FTL_BK_NONE &&",
+        "the reported (and acted-on) cold end includes blocks wear levelling may not move"),
+    "wear-level-no-seal": ("ftl_meta.c",
+        "\tif (seal_idle_streams(ftl, spread, max_ec))",
+        "\tif (0 && seal_idle_streams(ftl, spread, max_ec))",
+        "an idle GC/WL stream keeps its open block out of wear levelling forever"),
+    "ec-replay-no-page0": ("ftl_delta.c",
+        "\t\t\t\t\tif (page0_blk != last0)\n\t\t\t\t\t\tftl->bi[page0_blk].ec++;",
+        "\t\t\t\t\tif (page0_blk != last0)\n\t\t\t\t\t\t;",
+        "data blocks erased since the last commit lose that erase in a cut"),
+    "ec-replay-page0-every-entry": ("ftl_delta.c",
+        "\t\t\t\t\tif (page0_blk != last0)\n",
+        "\t\t\t\t\tif (1)\n",
+        "every slot of a page-0 program counts as an erase (overcount)"),
+    "ec-replay-no-logblk": ("ftl_delta.c",
+        "\tif (blk != tail0 && blk != next0)\n\t\tftl->bi[blk].ec++;",
+        "\tif (0)\n\t\tftl->bi[blk].ec++;",
+        "log blocks allocated since the last commit lose that erase in a cut"),
+    "commit-anchor-erase-late": ("ftl_meta.c",
+        "\tprepare_anchor(ftl);\n\tret = write_ec_pages(ftl, seq);",
+        "\tif (0)\n\t\tprepare_anchor(ftl);\n\tret = write_ec_pages(ftl, seq);",
+        "the anchor erase of a commit misses that commit's EC table"),
 }
 
 

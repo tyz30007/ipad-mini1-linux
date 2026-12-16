@@ -175,9 +175,10 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
 
 ## Tests and results (2026-12-15)
 
-`make test` (x86-64, ASan + UBSan + LeakSanitizer): **30 tests, 0 failed,
-~35.4 M checks** (20 min on this PC). `make test-arm` runs the same harness as an ARMv7 static
-binary under qemu-arm (Cortex-A9 model). For the 18 deterministic tests the
+`make test` (x86-64, ASan + UBSan + LeakSanitizer): **35 tests, 0 failed,
+~21.2 M checks** (11 min on this PC). `make test-arm` runs the same harness as an ARMv7 static
+binary under qemu-arm (Cortex-A9 model): all 35 tests pass there too, with the
+same 21,218,556 checks (18 min). For the 18 deterministic tests the
 op-by-op NAND trace (946,578 reads/programs/erases, each with the CRC of the
 data) is byte-identical between x86-64 and ARMv7.
 
@@ -199,21 +200,29 @@ out-of-order program, program after torn erase) and zero WARNs.
 | wedged_erase | every erase fails: read-only after 3, **no block marked bad**; fine again on the next mount |
 | dma_rules, unaligned | stack/heap/misaligned/overrun buffers refused; parsing at offsets 0–7 |
 | anchor_pingpong, wear | 100 commits over both anchors; static WL keeps erase counts within 38..46 after 48 k hot writes (WL called directly) |
-| wear_busy | the kernel's view: only the busy worker's `ftl_maintain()`, never idle, cold data everywhere: spread stays within `wl_spread` + 8 (25..46 at 16; before the fix 1..129; cold copies parked on the least-worn block instead: 24..54, fails) |
+| wear_busy | the kernel's view: only the busy worker's `ftl_maintain()`, never idle, cold data everywhere: spread stays within `wl_spread` + 8 (32..42 at 16; before the fix 1..129; cold copies parked on the least-worn block instead: 24..54, fails) |
+| wear_range | the range debugfs reports is the one wear levelling acts on (closed data/node blocks vs most worn), not the anchor spares' erase count 1 |
+| wear_idle_stream | GC copies, then only already-empty victims: the GC stream's open block idles; every usable block still within `wl_spread` + 8 (37..51; 23..51 before sealing idle stream blocks) |
+| ec_after_crash, ec_anchor | after a cut, every block's erase count equals the erases the simulated NAND did: data and log blocks erased since the last commit, and an anchor switched by the last commit |
+| ec_crash_long | 80 random cuts with GC and commits: counts never above the NAND's; 37 erases missing (196 without replay counting) |
 | extents | 20,000 sequential 4 KiB sectors in **1 leaf** (17 as points), then lone overwrites/trims split runs, a sequential rewrite joins them, remount |
 | crash_sweep_wl | power cut at every NAND operation inside the 11 workload steps that moved a cold block (210 cut points, 32 s); a full sweep of the same workload (every op, ~4,900 cut points, 10 min) passed once too |
 | crash_sweep_* | **power cut at every one of 1,645 / 2,921 NAND operations** of a workload with commits, GC (data and node), log block switches and an anchor switch; torn op lands nothing, part or all |
 | crash_sweep_mount | as above plus a second cut during the recovery mount |
 | crash_long_* | 300 cuts each on one volume without reformatting |
 
-**Mutation testing** (`make mutate`): 24 deliberately re-introduced bugs
+**Mutation testing** (`make mutate`): 30 deliberately re-introduced bugs
 (erase before log sync, trusting torn or stale log pages, logging before
 programming, no anchor switch after mount, count drift, GC resurrecting old
 data, marking bad on the first failed erase, never marking it, ...; for
 extents: a split run's tail mapped to the wrong sectors, a lookup that ignores
 run length, runs joined by lba alone; for wear levelling: only when idle,
-cold copies onto the least-worn block, copies without liveness checks); the
-suite must fail on each: **24/24 caught**. The wear-levelling stream's
+cold copies onto the least-worn block, copies without liveness checks, open
+blocks counted as movable, idle stream blocks never closed; for erase
+counts: replay ignoring page-0 PUTs or new log blocks, counting every page-0
+slot (an overcount, caught only by `ec_crash_long`'s never-above-the-NAND
+check), the anchor erased after the EC table); the
+suite must fail on each: **30/30 caught**. The wear-levelling stream's
 program-time liveness check alone is masked by the read-time check it shares
 with GC, so that mutation removes both (as for GC). The first round
 caught 9/15. Two misses were real test gaps, now closed by
@@ -234,7 +243,9 @@ checked: the cut fired, the FTL recovered, exact accounting, ext4 journal
 replay, `e2fsck -fn` clean, every file synced before any cut still matches its
 sha256. Same on the kernel's own `nandsim` (2 KiB pages, OOB, ECC). No
 WARN/BUG/hung task in a kernel log that is checked not to have wrapped.
-Result: **177/177** with the v2 (extents) module, see `build/vm-results/guest.log`.
+Result: **177/177** with the v2 (extents) module, see `build/vm-results/guest.log`;
+177/177 again after the wear-range, idle-stream and erase-count fixes (the
+debugfs `wear levelling:` line shows the new `closed ec` range).
 
 **On the iPad** (`tests/ipad-run.sh`, 2026-12-15, kernel #47, nothing written
 to NAND): `cowftl_simmtd` in RAM with the real SLC geometry (16 KiB pages,
@@ -504,17 +515,38 @@ dumps): spread 35 before round 21, 7 after round 22 (limit 8), 3 after round
 131..141. Round 6 is **not** reproduced and stays open, so this is still not
 a power-loss-safety claim.
 
-Observed along the way (no data impact, for later):
-- the debugfs `ec min..max` line includes the six spare anchor-area blocks
+Found in this series, fixed afterwards in the simulator (TDD, see the tests
+`wear_range`, `wear_idle_stream`, `ec_after_crash`, `ec_anchor`,
+`ec_crash_long`), not yet on the iPad:
+- the debugfs `ec min..max` line included the six spare anchor-area blocks
   (2..7, erase count 1) and open/log blocks, which wear levelling skips by
-  design, so it overstates the spread; show the closed data/node range;
-- a stream that writes rarely (most likely the GC stream in discard rounds)
-  can keep a half-full open block for a whole round (block 69: 48 pages,
-  erase count 100 while the rest went to ~120), and open blocks are
-  outside wear levelling; it rejoins the pool as the least-worn block once
-  closed;
-- erases after the last commit are not in the on-flash EC table, so a cut
-  can lose a block's latest erase count (round 21: 49 live, 48 after).
+  design. `ftl_wear_range()` is now the one scan wear levelling and the
+  stats line both use; the `wear levelling:` line ends with `closed ec
+  cold..max` (what the next move compares), and the harness's `SCAN` lines
+  show that range;
+- a stream that writes rarely (GC once its victims are already empty, the
+  WL stream once the spread is closed) kept a half-full open block for a
+  whole round (block 69: 48 pages, erase count 100 while the rest went to
+  ~120), outside wear levelling. Reproduced in the simulator (open GC block
+  at 23 while the rest reached 51); wear levelling now closes an idle GC/WL
+  stream block that lags the most worn by more than `wl_spread` (no summary
+  page: GC rebuilds its reverse map by a tree walk, as after a power cut)
+  and moves it. 37..51 after the fix; `wear_busy` tightened from 25..46 to
+  32..42 as a side effect, it had the same lag;
+- erases after the last commit were not in the on-flash EC table, so a cut
+  lost them (round 21: 49 live, 48 after). Replay now counts them from the
+  log: every log block past the committed tail and its pre-allocated
+  successor, and every data block a replayed PUT lands on page 0 of (once
+  per run of page-0 PUTs, so a block used twice since the commit counts
+  twice). A second, separate loss: the commit erased the other anchor
+  after writing its EC table, so a remount right after an anchor switch
+  lost that erase for good; the anchor is now switched before the table is
+  written. Over 80 random cuts with GC and commits running the counts never
+  exceed what the NAND did, and 37 erases stay missing (196 before, 44
+  with the anchor order unfixed): the ones the log cannot show (a block
+  erased but not yet programmed, page-0 entries still unsynced in RAM,
+  node blocks of a commit the cut interrupted). Closing those would need a
+  log record per erase, a format change, for under one count per cut.
 
 **The same rounds, many times, in KVM** (`tests/vm-powerloss.sh`, run as
 `GUEST=vm-powerloss.sh SEED=n tests/vmtest.sh ROUNDS`). The guest runs

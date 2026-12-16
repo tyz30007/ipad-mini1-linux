@@ -31,7 +31,7 @@ load() {
 pct() { df -P $MNT | awk 'NR==2 {sub("%", "", $5); print $5}'; }
 dead() { grep -q 'dead=1' /sys/module/cowftl/parameters/cut_after; }
 st() { grep -E 'volume|memdelta|replayed' $DBG/stats | tr -s ' ' | tr '\n' ' '; }
-wl() { awk '/^blocks:/ {e = $9} /^wear levelling:/ {m = $3} END {print "ec " e " wl " m}' $DBG/stats; }
+wl() { awk '/^wear levelling:/ {m = $3; r = $NF} END {print "ec " r " wl " m}' $DBG/stats; }
 # imghash FILE: sha256 (16 hex) of every MiB of /dev/cowftl0, read with O_DIRECT
 imghash() {
     i=0

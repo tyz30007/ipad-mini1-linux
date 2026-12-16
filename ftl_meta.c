@@ -352,6 +352,25 @@ static void build_super(struct ftl *ftl, u8 *pg, u64 seq)
 	ftl_hdr_seal(ftl, pg);
 }
 
+/*
+ * Erase the other anchor now if the current one is full, so that erase is in
+ * the EC table this commit writes (write_super would do it after the table).
+ * The current anchor keeps the newest valid superblock until the new one is
+ * programmed, so a cut in between finds that one, as before. On failure
+ * write_super retries the erase.
+ */
+static void prepare_anchor(struct ftl *ftl)
+{
+	u32 other = ftl->sb_cur ^ 1;
+
+	if (ftl->sb_next_page < ftl->geo.ppb)
+		return;
+	if (ftl_nand_erase(ftl, ftl->anchor[other]))
+		return;
+	ftl->sb_cur = other;
+	ftl->sb_next_page = 0;
+}
+
 /* Append the superblock to the current anchor; switch anchors when full. */
 static int write_super(struct ftl *ftl, u64 seq)
 {
@@ -412,6 +431,7 @@ int ftl_commit(struct ftl *ftl)
 	ret = ftl_btree_flush(ftl, ftl->md.ent, ftl->md.n, seq);
 	if (ret)
 		goto fail;
+	prepare_anchor(ftl);
 	ret = write_ec_pages(ftl, seq);
 	if (ret)
 		goto fail;
@@ -1286,6 +1306,34 @@ int ftl_gc_one(struct ftl *ftl)
 	return ftl_gc_block(ftl, victim);
 }
 
+/* ---- wear levelling --------------------------------------------------------- */
+
+/*
+ * What static wear levelling compares: the least-worn block it may move (a
+ * closed data or node block that is not NOGC) against the most worn usable
+ * block. Anchor-area blocks are outside both: the spares are erased once at
+ * format and never again.
+ */
+void ftl_wear_range(struct ftl *ftl, u32 *cold_blk, u32 *cold_ec, u32 *max_ec)
+{
+	u32 b, cold = FTL_BLK_NONE, hi = 0;
+
+	for (b = 0; b < ftl->geo.nblocks; b++) {
+		const struct ftl_blkinfo *bi = &ftl->bi[b];
+
+		if (bi->state == FTL_BS_BAD || bi->state == FTL_BS_ANCHOR)
+			continue;
+		hi = max(hi, bi->ec);
+		if (bi->state == FTL_BS_CLOSED && bi->kind != FTL_BK_NONE &&
+		    !(bi->flags & FTL_BF_NOGC) &&
+		    (cold == FTL_BLK_NONE || bi->ec < ftl->bi[cold].ec))
+			cold = b;
+	}
+	*cold_blk = cold;
+	*cold_ec = cold == FTL_BLK_NONE ? 0 : ftl->bi[cold].ec;
+	*max_ec = hi;
+}
+
 /*
  * Static wear levelling: allocation already prefers the least-worn free
  * block, but cold data pins its blocks. When the spread between the most
@@ -1295,23 +1343,44 @@ int ftl_gc_one(struct ftl *ftl)
  * rejoins the pool. One block per call, and only with free blocks to spare
  * beyond what GC and commits keep back.
  */
+/*
+ * A stream that rarely writes (GC when victims are already empty, the WL
+ * stream once the spread is closed) can keep its open block for a long time,
+ * and open blocks are outside wear levelling. Once such a block lags the most
+ * worn by more than @spread, close it where it is: no summary page, so GC
+ * rebuilds its reverse map by a tree walk, as for a block a power cut left
+ * open. GC and WL program every staged page before returning, so outside
+ * them these streams hold nothing in RAM; the user stream never idles long
+ * while blocks are being erased.
+ */
+static bool seal_idle_streams(struct ftl *ftl, u32 spread, u32 max_ec)
+{
+	static const int sids[] = { FTL_ST_GC, FTL_ST_WL };
+	bool sealed = false;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(sids); i++) {
+		struct ftl_stream *s = &ftl->st[sids[i]];
+
+		if (s->blk == FTL_BLK_NONE || s->nslots ||
+		    max_ec - ftl->bi[s->blk].ec <= spread)
+			continue;
+		ftl->bi[s->blk].state = FTL_BS_CLOSED;
+		s->blk = FTL_BLK_NONE;
+		sealed = true;
+	}
+	return sealed;
+}
+
 int ftl_wear_level(struct ftl *ftl, u32 spread)
 {
-	u32 b, cold = FTL_BLK_NONE, max_ec = 0, rounds;
+	u32 cold, cold_ec, max_ec, rounds;
 	int ret;
 
-	for (b = 0; b < ftl->geo.nblocks; b++) {
-		const struct ftl_blkinfo *bi = &ftl->bi[b];
-
-		if (bi->state == FTL_BS_BAD || bi->state == FTL_BS_ANCHOR)
-			continue;
-		max_ec = max(max_ec, bi->ec);
-		if (bi->state == FTL_BS_CLOSED && bi->kind != FTL_BK_NONE &&
-		    !(bi->flags & FTL_BF_NOGC) &&
-		    (cold == FTL_BLK_NONE || bi->ec < ftl->bi[cold].ec))
-			cold = b;
-	}
-	if (cold == FTL_BLK_NONE || max_ec - ftl->bi[cold].ec <= spread)
+	ftl_wear_range(ftl, &cold, &cold_ec, &max_ec);
+	if (seal_idle_streams(ftl, spread, max_ec))
+		ftl_wear_range(ftl, &cold, &cold_ec, &max_ec);
+	if (cold == FTL_BLK_NONE || max_ec - cold_ec <= spread)
 		return 0;
 	/* room for the move without touching what GC and commits keep back */
 	for (rounds = 0; ftl->nfree <= ftl->reserve + 2; rounds++) {

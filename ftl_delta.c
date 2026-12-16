@@ -418,7 +418,28 @@ static bool replay_ppa_ok(struct ftl *ftl, u32 ppa)
  * with epoch <= committed_epoch are already in the tree and are skipped.
  * Log blocks seen are marked FTL_BS_LOG so nothing allocates them before the
  * recovery commit has made them obsolete.
+ *
+ * The EC table only has the erases up to the last commit. The log shows the
+ * later ones: every log block past the committed tail and its pre-allocated
+ * successor was allocated (so erased) since, and so was every data block a
+ * replayed PUT lands on page 0 of, once per run of such PUTs (one page's
+ * slots are logged back to back; another life of the block has other entries
+ * in between).
  */
+static void replay_log_blk(struct ftl *ftl, u32 blk, u32 tail0, u32 next0)
+{
+	struct ftl_log *l = &ftl->log;
+	u32 i;
+
+	for (i = 0; i < l->nblocks; i++)
+		if (l->blocks[i] == blk)
+			return;
+	ftl->bi[blk].state = FTL_BS_LOG;
+	log_list_add(l, blk);
+	if (blk != tail0 && blk != next0)
+		ftl->bi[blk].ec++;
+}
+
 int ftl_log_replay(struct ftl *ftl, u32 tail_ppa, u64 tail_seq, u32 tail_prev,
 		   u32 next_blk)
 {
@@ -426,20 +447,17 @@ int ftl_log_replay(struct ftl *ftl, u32 tail_ppa, u64 tail_seq, u32 tail_prev,
 	struct ftl_log *l = &ftl->log;
 	u32 page = ftl_ppa_page(ftl, tail_ppa);
 	u32 blk = page / g->ppb, pg = page % g->ppb;
+	u32 tail0 = blk, next0 = next_blk, page0_blk = FTL_BLK_NONE;
 	u64 seq = tail_seq;
 	u32 prev = tail_prev;
 	u32 i, n, pages = 0;
 	int ret;
 
 	l->nblocks = 0;
-	if (blk < g->nblocks) {
-		ftl->bi[blk].state = FTL_BS_LOG;
-		log_list_add(l, blk);
-	}
-	if (next_blk < g->nblocks) {
-		ftl->bi[next_blk].state = FTL_BS_LOG;
-		log_list_add(l, next_blk);
-	}
+	if (blk < g->nblocks)
+		replay_log_blk(ftl, blk, tail0, next0);
+	if (next_blk < g->nblocks)
+		replay_log_blk(ftl, next_blk, tail0, next0);
 
 	while (blk < g->nblocks) {
 		const u8 *p = ftl->pg_b;
@@ -454,13 +472,10 @@ int ftl_log_replay(struct ftl *ftl, u32 tail_ppa, u64 tail_seq, u32 tail_prev,
 		n = get_unaligned_le32(p + FTL_H_W1);
 		if (n > l->max_ent)
 			break;
-		ftl->bi[blk].state = FTL_BS_LOG;
-		log_list_add(l, blk);
+		replay_log_blk(ftl, blk, tail0, next0);
 		next_blk = get_unaligned_le32(p + FTL_H_W2);
-		if (next_blk < g->nblocks && ftl->bi[next_blk].state != FTL_BS_ANCHOR) {
-			ftl->bi[next_blk].state = FTL_BS_LOG;
-			log_list_add(l, next_blk);
-		}
+		if (next_blk < g->nblocks && ftl->bi[next_blk].state != FTL_BS_ANCHOR)
+			replay_log_blk(ftl, next_blk, tail0, next0);
 
 		for (i = 0; i < n; i++) {
 			const u8 *e = p + FTL_HDR_SIZE + i * FTL_LOG_ENT_SIZE;
@@ -469,7 +484,9 @@ int ftl_log_replay(struct ftl *ftl, u32 tail_ppa, u64 tail_seq, u32 tail_prev,
 			u64 te = get_unaligned_le64(e + 8);
 			u8 type = te >> 56;
 			u64 epoch = te & FTL_EPOCH_MASK;
+			u32 last0 = page0_blk;
 
+			page0_blk = FTL_BLK_NONE;
 			if (type == FTL_D_CKPT_REF) {
 				/* must follow the superblock we loaded */
 				if (lba != (u32)ftl->sb_seq)
@@ -484,6 +501,11 @@ int ftl_log_replay(struct ftl *ftl, u32 tail_ppa, u64 tail_seq, u32 tail_prev,
 			case FTL_D_PUT:
 				if (lba >= ftl->user_sectors || !replay_ppa_ok(ftl, ppa))
 					goto corrupt;
+				if (ftl_ppa_page(ftl, ppa) % g->ppb == 0) {
+					page0_blk = ftl_ppa_blk(ftl, ppa);
+					if (page0_blk != last0)
+						ftl->bi[page0_blk].ec++;
+				}
 				fallthrough;
 			case FTL_D_TRIM:
 				if (lba >= ftl->user_sectors)

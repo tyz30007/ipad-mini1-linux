@@ -1327,6 +1327,274 @@ static int t_wear_busy(void)
 }
 
 /*
+ * The spread that debugfs reports must be the one wear levelling acts on:
+ * the least-worn block it may move (closed data or node block, not NOGC)
+ * against the most worn usable block. The anchor area's spare blocks are
+ * erased once at format and never again, so a plain min over all blocks
+ * reports a spread wear levelling can never close.
+ */
+static int t_wear_range(void)
+{
+	struct ftl_params par = { .memdelta_max = 256, .wl_spread = 16 };
+	struct env e;
+	u32 i, b, cold_blk, cold, hi, naive_lo = ~0U, exp_cold = ~0U, exp_hi = 0;
+
+	CHECK(env_init(&e, 2048, 16, 96, 2048, &par, 17) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)
+		CHECK(op_write(&e, i) == 0, "fill");
+	for (i = 0; i < 60 * e.nsec; i++) {
+		CHECK(op_write(&e, rnd_below(e.nsec / 10)) == 0, "hot write");
+		if (i % 64 == 0) {
+			CHECK(op_flush(&e) == 0, "flush");
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_maintain(e.ftl, false) == 0, "maintain (busy)");
+			mutex_unlock(&e.ftl->lock);
+		}
+	}
+	mutex_lock(&e.ftl->lock);
+	ftl_wear_range(e.ftl, &cold_blk, &cold, &hi);
+	mutex_unlock(&e.ftl->lock);
+	for (b = 0; b < e.geo.nblocks; b++) {
+		const struct ftl_blkinfo *bi = &e.ftl->bi[b];
+
+		if (bi->state == FTL_BS_BAD)
+			continue;
+		naive_lo = min(naive_lo, bi->ec);
+		if (bi->state == FTL_BS_ANCHOR)
+			continue;
+		exp_hi = max(exp_hi, bi->ec);
+		if (bi->state == FTL_BS_CLOSED && bi->kind != FTL_BK_NONE &&
+		    !(bi->flags & FTL_BF_NOGC))
+			exp_cold = min(exp_cold, bi->ec);
+	}
+	fprintf(stderr, "  wear range: all blocks %u..%u, wear levelling sees %u..%u (block %u)\n",
+		naive_lo, exp_hi, cold, hi, cold_blk);
+	CHECK(naive_lo < exp_cold, "scenario: anchor spares must sit below the closed blocks");
+	CHECK(cold_blk < e.geo.nblocks && e.ftl->bi[cold_blk].ec == cold,
+	      "coldest block %u does not carry ec %u", cold_blk, cold);
+	CHECK(cold == exp_cold && hi == exp_hi, "range %u..%u, expected %u..%u", cold, hi,
+	      exp_cold, exp_hi);
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * The iPad's block 69: a stream that rarely writes keeps its open block for a
+ * long time, and open blocks are outside wear levelling, so that block sits at
+ * its erase count while every other block wears. Phase 1 makes GC copy data
+ * (random overwrites), so the GC stream has a part-filled open block; phase 2
+ * overwrites a hot range in order, so every GC victim is already empty and the
+ * GC stream never writes again. Every usable block must still stay within
+ * wl_spread of the most worn, as in wear_busy.
+ */
+static int t_wear_idle_stream(void)
+{
+	struct ftl_params par = { .memdelta_max = 256, .wl_spread = 16 };
+	struct env e;
+	u32 i, b, hot, gc_blk, lo = ~0U, hi = 0, lo_blk = 0;
+
+	CHECK(env_init(&e, 2048, 16, 96, 2048, &par, 19) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)
+		CHECK(op_write(&e, i) == 0, "fill");
+	for (i = 0; i < 4 * e.nsec ||
+		    e.ftl->st[FTL_ST_GC].blk == FTL_BLK_NONE ||
+		    e.ftl->st[FTL_ST_GC].next_page < 2; i++) {
+		CHECK(i < 40 * e.nsec, "phase 1 never left a part-filled GC block");
+		CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "random write");
+		if (i % 64 == 0) {
+			CHECK(op_flush(&e) == 0, "flush");
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_maintain(e.ftl, false) == 0, "maintain (busy)");
+			mutex_unlock(&e.ftl->lock);
+		}
+	}
+	gc_blk = e.ftl->st[FTL_ST_GC].blk;
+	hot = e.nsec / 10;
+	for (i = 0; i < 60 * e.nsec; i++) {
+		CHECK(op_write(&e, i % hot) == 0, "hot write");
+		if (i % 64 == 0) {
+			CHECK(op_flush(&e) == 0, "flush");
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_maintain(e.ftl, false) == 0, "maintain (busy)");
+			mutex_unlock(&e.ftl->lock);
+		}
+	}
+	for (b = 0; b < e.geo.nblocks; b++) {
+		const struct ftl_blkinfo *bi = &e.ftl->bi[b];
+
+		if (bi->state == FTL_BS_BAD || bi->state == FTL_BS_ANCHOR)
+			continue;
+		if (bi->ec < lo) {
+			lo = bi->ec;
+			lo_blk = b;
+		}
+		hi = max(hi, bi->ec);
+	}
+	fprintf(stderr, "  idle stream: phase-1 GC block %u (ec %u, %s), usable blocks %u..%u (least worn: block %u, state %u), %llu moves\n",
+		gc_blk, e.ftl->bi[gc_blk].ec,
+		e.ftl->st[FTL_ST_GC].blk == gc_blk ? "still the open GC block" : "released",
+		lo, hi, lo_blk, e.ftl->bi[lo_blk].state,
+		(unsigned long long)e.ftl->stats.wl_moves);
+	fprintf(stderr, "  open blocks: user %u, gc %u, wl %u, node %u, log %u\n",
+		e.ftl->st[FTL_ST_USER].blk, e.ftl->st[FTL_ST_GC].blk, e.ftl->st[FTL_ST_WL].blk,
+		e.ftl->nst_blk, e.ftl->log.cur_blk);
+	CHECK(hi - lo <= par.wl_spread + 8, "wear spread %u..%u exceeds %u + 8 (block %u)", lo,
+	      hi, par.wl_spread, lo_blk);
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify after remount");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * Erase counts live in the EC table, written at each commit. Blocks erased
+ * after the last commit (new data and log blocks, GC destinations) must not
+ * lose those erases in a power cut: after the cut and remount every block's
+ * erase count equals the erases the NAND actually did.
+ */
+static u32 ec_mismatches(struct env *e, const char *when)
+{
+	u32 b, bad = 0;
+
+	for (b = 0; b < e->geo.nblocks; b++) {
+		const struct ftl_blkinfo *bi = &e->ftl->bi[b];
+
+		if (bi->state == FTL_BS_BAD || bi->ec == e->sim->blk_erases[b])
+			continue;
+		if (bad++ < 12)
+			fprintf(stderr, "  %s: block %u state %u kind %u: ec %u, NAND erased it %u times\n",
+				when, b, bi->state, bi->kind, bi->ec, e->sim->blk_erases[b]);
+	}
+	return bad;
+}
+
+static int t_ec_after_crash(void)
+{
+	struct ftl_params par = { .memdelta_max = 4096, .log_max_blocks = 8 };
+	struct env e;
+	u32 i, bad;
+	u64 commits;
+
+	CHECK(env_init(&e, 2048, 16, 64, 2048, &par, 23) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)
+		CHECK(op_write(&e, i) == 0, "fill");
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(commit_now(&e) == 0, "commit");
+	CHECK(ec_mismatches(&e, "after commit") == 0, "RAM erase counts off before the cut");
+	commits = e.ftl->stats.commits;
+	for (i = 0; i < 4 * 15; i++) {		/* ~4 data blocks, several log blocks */
+		CHECK(op_write(&e, i) == 0, "write");
+		CHECK(op_flush(&e) == 0, "flush");
+	}
+	CHECK(e.ftl->stats.commits == commits, "scenario: a commit ran before the cut");
+	do_crash(&e);
+	CHECK(do_mount(&e) == 0, "mount after the cut");
+	bad = ec_mismatches(&e, "after the cut");
+	CHECK(bad == 0, "%u blocks lost erase counts in the cut", bad);
+	CHECK(verify_crash(&e) == 0, "verify");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * A commit that switches anchors erases the other anchor. That erase has to
+ * be in the EC table the same commit writes, or a remount right after it
+ * (clean or a cut) loses it for good.
+ */
+static int t_ec_anchor(void)
+{
+	struct env e;
+	u32 i, cur, a;
+
+	CHECK(env_init(&e, 2048, 16, 64, 2048, NULL, 29) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	cur = e.ftl->sb_cur;
+	for (i = 0; e.ftl->sb_cur == cur; i++) {
+		CHECK(i < 4 * e.geo.ppb, "no anchor switch after %u commits", i);
+		CHECK(commit_now(&e) == 0, "commit");
+	}
+	do_crash(&e);
+	CHECK(do_mount(&e) == 0, "mount after the cut");
+	for (i = 0; i < 2; i++) {
+		a = e.ftl->anchor[i];
+		CHECK(e.ftl->bi[a].ec == e.sim->blk_erases[a],
+		      "anchor %u: ec %u, NAND erased it %u times", a, e.ftl->bi[a].ec,
+		      e.sim->blk_erases[a]);
+	}
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * Many cuts at random points with GC and commits running (crash_small: tiny
+ * memdelta, three log blocks): the counts may still miss an erase the log
+ * cannot show (a block erased but not yet programmed, page-0 log entries
+ * still unsynced in RAM, node blocks of a commit the cut interrupted), but
+ * must never exceed what the NAND did.
+ */
+static const struct crash_cfg crash_small;	/* defined with the crash tests */
+
+static int t_ec_crash_long(void)
+{
+	const struct crash_cfg *c = &crash_small;
+	struct env e;
+	u32 k, i, b, tries, crashes = 80, deficit = 0, worst = 0;
+	int ret;
+
+	CHECK(env_init(&e, c->page, c->ppb, c->nblk, c->sec, &c->par, 41) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	CHECK(commit_now(&e) == 0, "commit the format's marker erases");
+	for (k = 0; k < crashes; k++) {
+		ftl_sim_cut_after(e.sim, 1 + rnd_below(c->nops));
+		for (i = 0; i < c->nops; i++) {
+			ret = workload_step(&e, i);
+			CHECK(ret != -EBADMSG, "live mismatch, crash %u", k);
+			if (ret)
+				break;
+		}
+		do_crash(&e);
+		ftl_sim_power_on(e.sim);
+		for (tries = 0; tries < 4; tries++) {
+			ret = do_mount(&e);
+			ftl_sim_power_on(e.sim);
+			if (!ret)
+				break;
+			do_crash(&e);
+		}
+		CHECK(ret == 0, "mount after crash %u: %d", k, ret);
+		CHECK(verify_crash(&e) == 0, "crash %u", k);
+		deficit = 0;
+		for (b = 0; b < e.geo.nblocks; b++) {
+			u32 ec = e.ftl->bi[b].ec, nand = e.sim->blk_erases[b];
+
+			if (e.ftl->bi[b].state == FTL_BS_BAD)
+				continue;
+			CHECK(ec <= nand, "crash %u: block %u (state %u) counted %u erases, NAND did %u",
+			      k, b, e.ftl->bi[b].state, ec, nand);
+			deficit += nand - ec;
+			worst = max(worst, nand - ec);
+		}
+	}
+	fprintf(stderr, "  ec after %u cuts: %u erases missing over %u blocks (worst block %u), %llu erases in all\n",
+		crashes, deficit, e.geo.nblocks, worst, (unsigned long long)e.sim->nerase);
+	for (b = 0; b < e.geo.nblocks; b++)
+		if (e.sim->blk_erases[b] - e.ftl->bi[b].ec > 1)
+			fprintf(stderr, "    block %u state %u kind %u: ec %u, NAND %u%s\n", b,
+				e.ftl->bi[b].state, e.ftl->bi[b].kind, e.ftl->bi[b].ec,
+				e.sim->blk_erases[b],
+				b == e.ftl->anchor[0] || b == e.ftl->anchor[1] ? " (anchor)" : "");
+	/* measured: 37 missing (196 without replay counting, 44 with late anchor erases) */
+	CHECK(deficit <= crashes * 3 / 4, "%u erases missing after %u cuts", deficit, crashes);
+	env_free(&e);
+	return 0;
+}
+
+/*
  * A data block emptied by overwrites may only be erased once the log entries
  * that emptied it are durable. Force exactly that sequence: overwrite a whole
  * block without a flush, let GC release it, make the allocator hand it out
@@ -1691,6 +1959,11 @@ static const struct tdef tests[] = {
 	{ "wear", t_wear },
 	{ "extents", t_extents },
 	{ "wear_busy", t_wear_busy },
+	{ "wear_range", t_wear_range },
+	{ "wear_idle_stream", t_wear_idle_stream },
+	{ "ec_after_crash", t_ec_after_crash },
+	{ "ec_anchor", t_ec_anchor },
+	{ "ec_crash_long", t_ec_crash_long },
 	{ "crash_sweep_small", t_crash_sweep_small },
 	{ "crash_sweep_wl", t_crash_sweep_wl },
 	{ "crash_sweep_spp1", t_crash_sweep_spp1 },
