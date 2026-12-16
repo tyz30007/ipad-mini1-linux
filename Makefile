@@ -40,7 +40,7 @@ KDIR   ?= /lib/modules/$(shell uname -r)/build
 ARMKDIR ?= $(HOME)/ipad-mini1/stage4/real-slim
 IMAGE  ?= cascadia-build
 
-.PHONY: all test test-arm bench kmod kmod-arm vmtest callgraph mutate clean
+.PHONY: all test test-arm bench kmod kmod-arm vmtest callgraph mutate mtd-utils clean
 
 all: $(BUILD)/ftl_test
 
@@ -92,6 +92,17 @@ kmod-arm:
 
 vmtest: kmod
 	./tests/vmtest.sh
+
+# Arch's mtd-utils for the VM's runbook rehearsal, no root and no install: the
+# package signature is checked with gpg against the Arch keyring file.
+MTDU_PKG := mtd-utils-2.3.1-2-x86_64.pkg.tar.zst
+MTDU_URL := https://geo.mirror.pkgbuild.com/extra/os/x86_64/$(MTDU_PKG)
+mtd-utils:
+	@mkdir -p $(BUILD)/mtd-utils/gnupg && chmod 700 $(BUILD)/mtd-utils/gnupg
+	cd $(BUILD)/mtd-utils && curl -fsSLO $(MTDU_URL) && curl -fsSLO $(MTDU_URL).sig && \
+	  GNUPGHOME=$$PWD/gnupg gpg -q --import /usr/share/pacman/keyrings/archlinux.gpg && \
+	  GNUPGHOME=$$PWD/gnupg gpg --verify $(MTDU_PKG).sig $(MTDU_PKG) && \
+	  tar --zstd -xf $(MTDU_PKG) usr/bin
 
 # Compiler call graph of the ARM modules: no recursion, worst-case stack.
 callgraph:

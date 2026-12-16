@@ -30,7 +30,12 @@ static int stream_find(const struct ftl_stream *s, u32 lba)
 
 bool ftl_stream_pending(const struct ftl *ftl)
 {
-	return ftl->st[FTL_ST_USER].nslots || ftl->st[FTL_ST_GC].nslots;
+	int i;
+
+	for (i = 0; i < FTL_NR_STREAMS; i++)
+		if (ftl->st[i].nslots)
+			return true;
+	return false;
 }
 
 bool ftl_need_commit(const struct ftl *ftl)
@@ -66,7 +71,9 @@ static void stream_close_block(struct ftl *ftl, int sid)
 /*
  * User data may not dip into the reserve; GC copies may. GC itself never runs
  * from here: ftl_user_space() makes room before the user stream programs, so
- * the call graph has no stream_program -> GC -> stream_program cycle.
+ * the call graph has no stream_program -> GC -> stream_program cycle. The
+ * wear-levelling stream takes the most worn free block: what it carries is
+ * cold, so that block gets to rest.
  */
 static int stream_open_block(struct ftl *ftl, int sid)
 {
@@ -74,8 +81,11 @@ static int stream_open_block(struct ftl *ftl, int sid)
 	u32 i, n = (ftl->geo.ppb - 1) * ftl->geo.spp;
 	int ret;
 
-	ret = ftl_blk_alloc(ftl, FTL_BS_OPEN, FTL_BK_DATA, sid != FTL_ST_USER,
-			    &s->blk);
+	if (sid == FTL_ST_WL)
+		ret = ftl_blk_alloc_worn(ftl, FTL_BS_OPEN, FTL_BK_DATA, true, &s->blk);
+	else
+		ret = ftl_blk_alloc(ftl, FTL_BS_OPEN, FTL_BK_DATA,
+				    sid != FTL_ST_USER, &s->blk);
 	if (ret) {
 		s->blk = FTL_BLK_NONE;
 		return ret;
@@ -137,7 +147,7 @@ int ftl_stream_program(struct ftl *ftl, int sid)
 		u32 ppa = ftl_page_ppa(ftl, page) | i;
 		u32 idx = s->next_page * g->spp + i;
 
-		if (sid == FTL_ST_GC) {
+		if (sid != FTL_ST_USER) {
 			u32 cur;
 
 			/* a newer write or trim since GC read it wins */
@@ -319,8 +329,10 @@ int ftl_flush(struct ftl *ftl)
 
 /*
  * Background work (flush worker): commit at the watermarks, keep the free
- * pool above the reserve, relocate scrub/retired blocks, and when idle do
- * static wear levelling. Bounded work per call.
+ * pool above the reserve, relocate scrub/retired blocks, and static wear
+ * levelling: when idle, and every FTL_WL_INTERVAL erases while busy (a
+ * device that is never idle must not let cold data pin its blocks). Bounded
+ * work per call.
  */
 int ftl_maintain(struct ftl *ftl, bool idle)
 {
@@ -348,7 +360,9 @@ int ftl_maintain(struct ftl *ftl, bool idle)
 			break;
 		}
 	}
-	if (!ret && idle)
-		ret = ftl_wear_level(ftl, 256);
+	if (!ret && (idle || ftl->wl_erases >= FTL_WL_INTERVAL)) {
+		ftl->wl_erases = 0;
+		ret = ftl_wear_level(ftl, ftl->par.wl_spread);
+	}
 	return ret;
 }

@@ -13,6 +13,8 @@
  *   cat /sys/module/cowftl_simmtd/parameters/violations       # must be 0
  *   echo 1 > .../fail_erase_all  # wedged controller: every erase fails
  *   cat .../bad_blocks           # blocks marked bad on this medium
+ *   echo 1 > .../forget_marks    # drop markbad's marks, as apple_mtd does
+ *                                # at every attach (factory bad stays)
  *
  * The callback parameters work on the loaded medium only (sysfs); given on
  * the insmod command line they are refused (-ENODEV) instead of touching a
@@ -34,6 +36,9 @@ static unsigned int p_page = 4096;
 module_param_named(page_size, p_page, uint, 0444);
 static unsigned int p_seed = 1;
 module_param_named(seed, p_seed, uint, 0444);
+static char *p_name = "cowftl-sim";
+module_param_named(name, p_name, charp, 0444);
+MODULE_PARM_DESC(name, "MTD name (tests use apple-nand to check cowftl's refusal)");
 
 static struct ftl_sim *sim;
 static struct mtd_info simmtd;
@@ -142,6 +147,55 @@ static int bad_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops bad_ops = { .get = bad_get };
 module_param_cb(bad_blocks, &bad_ops, NULL, 0444);
 
+static int forget_set(const char *val, const struct kernel_param *kp)
+{
+	if (!sim)
+		return -ENODEV;
+	mutex_lock(&sim_lock);
+	ftl_sim_forget_marks(sim);
+	mutex_unlock(&sim_lock);
+	pr_notice("cowftl_simmtd: bad-block marks forgotten (like an apple_mtd re-attach)\n");
+	return 0;
+}
+
+static const struct kernel_param_ops forget_ops = { .set = forget_set };
+module_param_cb(forget_marks, &forget_ops, NULL, 0200);
+
+
+/*
+ * Like apple_ftl.mtd_write=0 in the Pico's backup loader: the MTD loses
+ * MTD_WRITEABLE, so UBI attaches it in read-only mode. Takes effect at the
+ * next attach (UBI and cowftl read the flag then).
+ */
+static int wp_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (!sim)
+		return -ENODEV;
+	mutex_lock(&sim_lock);
+	if (on)
+		simmtd.flags &= ~MTD_WRITEABLE;
+	else
+		simmtd.flags |= MTD_WRITEABLE;
+	mutex_unlock(&sim_lock);
+	pr_notice("cowftl_simmtd: %s\n", on ? "write-protected" : "writeable");
+	return 0;
+}
+
+static int wp_get(char *buf, const struct kernel_param *kp)
+{
+	if (!sim)
+		return -ENODEV;
+	return sysfs_emit(buf, "%d\n", !(simmtd.flags & MTD_WRITEABLE));
+}
+
+static const struct kernel_param_ops wp_ops = { .set = wp_set, .get = wp_get };
+module_param_cb(write_protect, &wp_ops, NULL, 0644);
+
 static int simmtd_read(struct mtd_info *mtd, loff_t from, size_t len,
 		       size_t *retlen, u_char *buf)
 {
@@ -242,7 +296,7 @@ static int __init simmtd_init(void)
 	sim = ftl_sim_create(p_page, p_ppb, p_nblocks, p_seed);
 	if (!sim)
 		return -ENOMEM;
-	simmtd.name = "cowftl-sim";
+	simmtd.name = p_name;
 	simmtd.type = MTD_NANDFLASH;
 	simmtd.flags = MTD_CAP_NANDFLASH;
 	simmtd.size = (u64)p_nblocks * p_ppb * p_page;

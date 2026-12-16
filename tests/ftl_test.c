@@ -111,6 +111,7 @@ struct env {
 	u32 **pend;		/* versions written since the last flush */
 	u32 *npend, *cpend;
 	u32 next_ver;
+	u32 hot;		/* workload writes/trims only lbas below this (0 = all) */
 	u8 *wbuf, *rbuf;
 };
 
@@ -205,6 +206,8 @@ static int do_format(struct env *e)
 {
 	int ret;
 
+	if (e->ftl)
+		ftl_destroy(e->ftl);
 	e->ftl = ftl_create(&e->geo, sim_ops(), e->sim, &e->par);
 	if (!e->ftl)
 		return -ENOMEM;
@@ -502,6 +505,89 @@ static int t_splits(void)
 	return 0;
 }
 
+static int count_leaves_fn(struct ftl *ftl, void *arg, u32 level, u32 node,
+			   u32 key, u32 val)
+{
+	if (level == 0 && key == FTL_LBA_NONE)
+		(*(u32 *)arg)++;
+	return 0;
+}
+
+static u32 nr_leaves(struct env *e)
+{
+	u32 n = 0;
+
+	mutex_lock(&e->ftl->lock);
+	if (ftl_btree_walk(e->ftl, count_leaves_fn, &n))
+		n = ~0U;
+	mutex_unlock(&e->ftl->lock);
+	return n;
+}
+
+static int commit_now(struct env *e)
+{
+	int ret;
+
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_commit(e->ftl);
+	mutex_unlock(&e->ftl->lock);
+	return ret;
+}
+
+/*
+ * Extents: sequential data costs a leaf entry per run, not per sector.
+ * 20000 sequentially written 4 KiB sectors are ~40 runs (one per data
+ * block); as points they need over a dozen leaves. Then single-sector
+ * overwrites and trims in the middle of runs split them, and everything
+ * is still read back right, before and after a remount.
+ */
+static int t_extents(void)
+{
+	struct ftl_params par = { .memdelta_max = 4096 };
+	struct env e;
+	u32 i, lba, leaves, keys;
+
+	CHECK(env_init(&e, 16384, 128, 160, 4096, &par, 41) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	CHECK(e.nsec > 20000, "size %u", e.nsec);
+	for (i = 0; i < 20000; i++)
+		CHECK(op_write(&e, i) == 0, "seq write %u", i);
+	CHECK(op_flush(&e) == 0 && commit_now(&e) == 0, "commit");
+	leaves = nr_leaves(&e);
+	fprintf(stderr, "  extents: 20000 sequential sectors -> %u leaves, depth %u\n",
+		leaves, e.ftl->depth);
+	CHECK(leaves == 1 && e.ftl->depth == 1, "sequential data took %u leaves", leaves);
+	CHECK(ftl_btree_check(e.ftl, &keys) == 0 && keys == 20000,
+	      "check counts %u mapped sectors", keys);
+
+	/* split runs: lone overwrites, short trims, run edges */
+	for (i = 0; i < 300; i++) {
+		lba = rnd_below(20000);
+		if (i % 3)
+			CHECK(op_write(&e, lba) == 0, "overwrite");
+		else
+			CHECK(op_trim(&e, lba, 1 + rnd_below(5)) == 0, "trim");
+	}
+	CHECK(op_write(&e, 0) == 0 && op_write(&e, 19999) == 0, "edges");
+	CHECK(op_trim(&e, 20000, 50) == 0, "trim past the data");
+	CHECK(op_flush(&e) == 0 && commit_now(&e) == 0, "commit");
+	CHECK(verify_all(&e) == 0, "verify after splits");
+	CHECK(check_structure(&e) == 0, "structure after splits");
+
+	/* rewrite the tail sequentially: runs merge again */
+	for (i = 10000; i < 20000; i++)
+		CHECK(op_write(&e, i) == 0, "rewrite");
+	CHECK(op_flush(&e) == 0 && commit_now(&e) == 0, "commit");
+	CHECK(verify_all(&e) == 0, "verify after rewrite");
+	CHECK(check_structure(&e) == 0, "structure after rewrite");
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify after remount");
+	CHECK(check_structure(&e) == 0, "structure after remount");
+	CHECK(nr_leaves(&e) == 1, "still one leaf, got %u", nr_leaves(&e));
+	env_free(&e);
+	return 0;
+}
+
 /* Random workload with remounts, model checked. */
 static int t_random(u32 page, u32 ppb, u32 nblk, u32 sec,
 		    const struct ftl_params *par, u32 nops, u32 seed)
@@ -599,11 +685,13 @@ struct crash_cfg {
 	struct ftl_params par;
 	u32 nops;
 	u32 seed;
+	u32 hot;		/* > 0: write every lba once first (cold data),
+				 * then the workload only touches lbas < hot */
 };
 
 static int workload_step(struct env *e, u32 i)
 {
-	u32 r = rnd_below(100), lba = rnd_below(e->nsec), n;
+	u32 r = rnd_below(100), lba = rnd_below(e->hot ? e->hot : e->nsec), n;
 	long v;
 	int ret;
 
@@ -640,6 +728,12 @@ static int crash_once(const struct crash_cfg *c, s64 cut, s64 mount_cut,
 	CHECK(env_init(&e, c->page, c->ppb, c->nblk, c->sec, &c->par, c->seed) == 0,
 	      "init");
 	CHECK(do_format(&e) == 0, "format");
+	if (c->hot) {
+		for (i = 0; i < e.nsec; i++)
+			CHECK(op_write(&e, i) == 0, "cold fill");
+		CHECK(op_flush(&e) == 0, "cold fill flush");
+		e.hot = c->hot;
+	}
 	ftl_sim_cut_after(e.sim, cut);
 	for (i = 0; i < c->nops; i++) {
 		ret = workload_step(&e, i);
@@ -882,6 +976,138 @@ static int t_wedged_erase(void)
 	return 0;
 }
 
+/* Free-block markers, and format never runs over UBI. */
+static int t_format_guards(void)
+{
+	struct ftl_params par = { .memdelta_max = 512, .mark_free = true };
+	struct env e;
+	u64 p0, e0, ops_commit;
+	u32 b, marked = 0, blank = 0, nmark;
+	u8 *pg;
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, &par, 16) == 0, "init");
+	/* a UBI erase-counter header in one block: format must write nothing */
+	pg = ftl_sim_page(e.sim, 37 * 32);
+	memcpy(pg, "UBI#", 4);
+	e.sim->pstate[37 * 32] = SIM_PROGRAMMED;
+	e.sim->next_prog[37] = 1;
+	p0 = e.sim->nprog;
+	e0 = e.sim->nerase;
+	CHECK(do_format(&e) == -EEXIST, "format over a UBI header refused");
+	CHECK(e.sim->nprog == p0 && e.sim->nerase == e0, "nothing written (%llu programs, %llu erases)",
+	      (unsigned long long)(e.sim->nprog - p0), (unsigned long long)(e.sim->nerase - e0));
+	CHECK(ftl_sim_ops.erase(e.sim, 37) == 0, "erase the region first");
+	e0 = e.sim->ops;
+	CHECK(do_format(&e) == 0, "format once erased");
+	/* every free block has the marker in page 0; nothing in the volume reads blank */
+	for (b = 0; b < e.geo.nblocks; b++) {
+		pg = ftl_sim_page(e.sim, b * 32);
+		if (e.ftl->bi[b].state == FTL_BS_FREE) {
+			CHECK(e.sim->pstate[b * 32] == SIM_PROGRAMMED &&
+			      get_unaligned_le32(pg + FTL_H_MAGIC) == FTL_MAGIC_FREE &&
+			      ftl_hdr_check(e.ftl, pg, FTL_MAGIC_FREE), "block %u marked", b);
+			marked++;
+		}
+		if (e.sim->pstate[b * 32] == SIM_ERASED)
+			blank++;
+	}
+	nmark = marked;
+	CHECK(marked == e.ftl->nfree && marked == e.ftl->stats.prog_mark, "%u marked, %u free",
+	      marked, e.ftl->nfree);
+	/*
+	 * Blank only by design: the anchor area (spares, the other anchor) and
+	 * blocks the FTL holds erased for its next log block or open streams.
+	 * The tail, which an old kernel's guard always samples, reads non-blank.
+	 */
+	for (b = 0; b < e.geo.nblocks; b++) {
+		bool held = e.ftl->bi[b].state == FTL_BS_ANCHOR || b == e.ftl->log.cur_blk ||
+			    b == e.ftl->log.next_blk || b == e.ftl->nst_blk ||
+			    b == e.ftl->st[0].blk || b == e.ftl->st[1].blk;
+
+		if (e.sim->pstate[b * 32] == SIM_ERASED)
+			CHECK(held, "block %u (state %u) reads blank after format", b,
+			      e.ftl->bi[b].state);
+		if (b >= e.geo.nblocks - 16)
+			CHECK(e.sim->pstate[b * 32] != SIM_ERASED, "tail block %u blank", b);
+	}
+	(void)blank;
+	ops_commit = e.sim->ops - e0 - 2 * nmark;
+	/* the allocator erases before use: a full workload over marked blocks */
+	for (b = 0; b < 3 * e.nsec; b++) {
+		CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "write");
+		if (b % 100 == 0)
+			CHECK(op_flush(&e) == 0, "flush");
+	}
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+
+	/* a power cut in the middle of marking leaves a valid, empty volume */
+	CHECK(env_init(&e, 2048, 32, 64, 512, &par, 16) == 0, "init");
+	ftl_sim_cut_after(e.sim, (s64)ops_commit + 7);
+	CHECK(do_format(&e) != 0, "format cut while marking");
+	do_crash(&e);
+	ftl_sim_power_on(e.sim);
+	CHECK(do_mount(&e) == 0, "mount after a cut while marking");
+	CHECK(check_structure(&e) == 0, "structure");
+	for (b = 0; b < e.nsec; b++)
+		CHECK(op_write(&e, b) == 0, "write");
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(verify_all(&e) == 0, "verify");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * apple_mtd forgets markbad at its next attach. The FTL keeps its own bad
+ * blocks in the erase-count table, so a block that failed stays out of use.
+ */
+static int t_bad_persist(void)
+{
+	struct ftl_params par = { .memdelta_max = 256 };
+	struct env e;
+	u32 b, x = FTL_BLK_NONE, i, ers;
+	u8 snap[64];
+
+	CHECK(env_init(&e, 2048, 32, 64, 512, &par, 17) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	/* the block the allocator takes next (lowest erase count, lowest index) */
+	for (b = 0; b < e.geo.nblocks; b++)
+		if (e.ftl->bi[b].state == FTL_BS_FREE &&
+		    (x == FTL_BLK_NONE || e.ftl->bi[b].ec < e.ftl->bi[x].ec))
+			x = b;
+	e.sim->fail_erase_blk = x;
+	for (i = 0; i < 4 * e.nsec && e.ftl->bi[x].state != FTL_BS_BAD; i++)
+		CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "write");
+	CHECK(e.ftl->bi[x].state == FTL_BS_BAD && e.sim->bad[x], "block %u failed its erase and was marked", x);
+	CHECK(do_unmount(&e) == 0, "unmount (commit)");
+	ftl_sim_forget_marks(e.sim);	/* the MTD forgets, as apple_mtd does */
+	CHECK(!e.sim->bad[x], "sim forgot");
+	memcpy(snap, ftl_sim_page(e.sim, x * 32), sizeof(snap));
+	ers = e.sim->blk_erases[x];
+	CHECK(do_mount(&e) == 0, "mount");
+	CHECK(e.ftl->bi[x].state == FTL_BS_BAD && e.ftl->stats.bad_kept == 1,
+	      "block %u still bad after the MTD forgot (kept %llu)", x,
+	      (unsigned long long)e.ftl->stats.bad_kept);
+	for (i = 0; i < 6 * e.nsec; i++) {
+		CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "write");
+		if (i % 100 == 0)
+			CHECK(op_flush(&e) == 0, "flush");
+	}
+	CHECK(op_flush(&e) == 0, "flush");
+	CHECK(!memcmp(snap, ftl_sim_page(e.sim, x * 32), sizeof(snap)) &&
+	      e.sim->blk_erases[x] == ers, "bad block %u erased again (%u -> %u)", x, ers,
+	      e.sim->blk_erases[x]);
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(e.ftl->bi[x].state == FTL_BS_BAD, "still bad after another commit");
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	env_free(&e);
+	return 0;
+}
+
 /* Corrected reads schedule a scrub; uncorrectable data reads fail cleanly. */
 static int t_read_errors(void)
 {
@@ -1039,8 +1265,9 @@ static int t_wear(void)
 		lo = min(lo, e.ftl->bi[b].ec);
 		hi = max(hi, e.ftl->bi[b].ec);
 	}
-	fprintf(stderr, "  wear: erase counts %u..%u after %u hot writes\n", lo, hi,
-		60 * e.nsec);
+	fprintf(stderr, "  wear: erase counts %u..%u after %u hot writes, %llu erases, %llu moves, free %u reserve %u\n",
+		lo, hi, 60 * e.nsec, (unsigned long long)e.ftl->stats.erases,
+		(unsigned long long)e.ftl->stats.wl_moves, e.ftl->nfree, e.ftl->reserve);
 	CHECK(lo > 0, "a block was never erased (cold data pinned it)");
 	CHECK(hi - lo <= hi / 2 + 16, "wear spread %u..%u too wide", lo, hi);
 	CHECK(verify_all(&e) == 0, "verify");
@@ -1049,6 +1276,52 @@ static int t_wear(void)
 	for (b = FTL_ANCHOR_SCAN; b < e.geo.nblocks; b++)
 		if (e.ftl->bi[b].state != FTL_BS_BAD)
 			CHECK(e.ftl->bi[b].ec >= lo, "erase counts persisted");
+	env_free(&e);
+	return 0;
+}
+
+/*
+ * What the kernel actually runs: no direct ftl_wear_level() calls, only the
+ * background worker's ftl_maintain() every so often, and the device is never
+ * idle (the iPad's harness rounds write without pause). Cold data (written
+ * once) must still not pin its blocks: the erase-count spread over all
+ * usable blocks stays within wl_spread plus what one move can lag.
+ */
+static int t_wear_busy(void)
+{
+	struct ftl_params par = { .memdelta_max = 256, .wl_spread = 16 };
+	struct env e;
+	u32 i, b, lo = ~0U, hi = 0, hot;
+
+	CHECK(env_init(&e, 2048, 16, 96, 2048, &par, 13) == 0, "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)		/* cold data everywhere */
+		CHECK(op_write(&e, i) == 0, "fill");
+	hot = e.nsec / 10;
+	for (i = 0; i < 60 * e.nsec; i++) {	/* hammer 10% of the space */
+		CHECK(op_write(&e, rnd_below(hot)) == 0, "hot write");
+		if (i % 64 == 0) {
+			CHECK(op_flush(&e) == 0, "flush");
+			mutex_lock(&e.ftl->lock);
+			CHECK(ftl_maintain(e.ftl, false) == 0, "maintain (busy)");
+			mutex_unlock(&e.ftl->lock);
+		}
+	}
+	for (b = FTL_ANCHOR_SCAN; b < e.geo.nblocks; b++) {
+		if (e.ftl->bi[b].state == FTL_BS_BAD)
+			continue;
+		lo = min(lo, e.ftl->bi[b].ec);
+		hi = max(hi, e.ftl->bi[b].ec);
+	}
+	fprintf(stderr, "  wear (busy, spread %u): erase counts %u..%u, %llu erases, %llu moves\n",
+		par.wl_spread, lo, hi, (unsigned long long)e.ftl->stats.erases,
+		(unsigned long long)e.ftl->stats.wl_moves);
+	CHECK(hi - lo <= par.wl_spread + 8, "wear spread %u..%u exceeds %u + 8", lo, hi,
+	      par.wl_spread);
+	CHECK(verify_all(&e) == 0, "verify");
+	CHECK(check_structure(&e) == 0, "structure");
+	CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+	CHECK(verify_all(&e) == 0, "verify after remount");
 	env_free(&e);
 	return 0;
 }
@@ -1239,6 +1512,61 @@ static const struct crash_cfg crash_spp1 = {
 	.nops = 3000, .seed = 32,
 };
 
+/* wear levelling on a hair trigger: the workload relocates cold blocks */
+static const struct crash_cfg crash_wl = {
+	.page = 2048, .ppb = 16, .nblk = 64, .sec = 512,
+	.par = { .node_cap = 16, .memdelta_max = 200, .user_sectors = 600,
+		 .log_max_blocks = 3, .wl_spread = 1 },
+	.nops = 12000, .seed = 33, .hot = 60,
+};
+
+/*
+ * Cut at every program/erase inside the workload steps that moved a cold
+ * block (static wear levelling), and nowhere else: a plain sweep of this
+ * workload would be ~5,000 cut points of mostly user writes.
+ */
+static int t_crash_sweep_wl(void)
+{
+	const struct crash_cfg *c = &crash_wl;
+	u64 lo[16], hi[16], base, o0, m0;
+	u32 i, nr = 0, runs = 0, k;
+	struct env e;
+	s64 cut;
+
+	CHECK(env_init(&e, c->page, c->ppb, c->nblk, c->sec, &c->par, c->seed) == 0,
+	      "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < e.nsec; i++)
+		CHECK(op_write(&e, i) == 0, "cold fill");
+	CHECK(op_flush(&e) == 0, "cold fill flush");
+	e.hot = c->hot;
+	base = e.sim->ops;	/* crash_once() arms the cut here */
+	for (i = 0; i < c->nops; i++) {
+		o0 = e.sim->ops;
+		m0 = e.ftl->stats.wl_moves;
+		CHECK(workload_step(&e, i) == 0, "op %u", i);
+		if (e.ftl->stats.wl_moves != m0 && nr < ARRAY_SIZE(lo)) {
+			lo[nr] = o0 - base;
+			hi[nr] = e.sim->ops - base;
+			nr++;
+		}
+	}
+	fprintf(stderr, "  %llu wear-levelling moves in %u steps (%llu erases)\n",
+		(unsigned long long)e.ftl->stats.wl_moves, nr,
+		(unsigned long long)e.ftl->stats.erases);
+	env_free(&e);
+	CHECK(nr >= 5, "only %u wear-levelling steps to cut", nr);
+	for (k = 0; k < nr; k++) {
+		for (cut = lo[k]; cut <= (s64)hi[k]; cut++) {
+			if (crash_once(c, cut, -1, NULL))
+				return -1;
+			runs++;
+		}
+	}
+	fprintf(stderr, "  crash sweep inside wear levelling: %u cut points\n", runs);
+	return 0;
+}
+
 static int t_crash_sweep_small(void)
 {
 	return t_crash_sweep(&crash_small, 1, 0);
@@ -1264,6 +1592,82 @@ static int t_crash_long_spp1(void)
 	return t_crash_long(&crash_spp1, 300);
 }
 
+/*
+ * The iPad's power-loss rounds on one volume: workload, crash, replay mount,
+ * verify, a burst of writes (ext4's journal replay), clean unmount (commit),
+ * mount again and verify everything, then the next round. On the device,
+ * round 6 lost data across exactly this unmount/mount after a 14,262-entry
+ * replay; the small configs above never replay more than a few hundred.
+ */
+static int t_crash_cycle(const struct crash_cfg *c, u32 rounds, u32 post_ops)
+{
+	struct env e;
+	u32 k, i;
+	u64 replayed, rmax = 0;
+	int ret;
+
+	CHECK(env_init(&e, c->page, c->ppb, c->nblk, c->sec, &c->par, c->seed) == 0,
+	      "init");
+	CHECK(do_format(&e) == 0, "format");
+	for (k = 0; k < rounds; k++) {
+		ftl_sim_cut_after(e.sim, 1 + rnd_below(c->nops));
+		for (i = 0; i < 40 * c->nops; i++) {
+			ret = workload_step(&e, i);
+			if (ret == -EBADMSG)
+				CHECK(0, "live mismatch, round %u", k);
+			if (ret)
+				break;
+		}
+		do_crash(&e);
+		ftl_sim_power_on(e.sim);
+		ret = do_mount(&e);
+		CHECK(ret == 0, "mount after crash %u: %d", k, ret);
+		replayed = e.ftl->stats.replayed;
+		rmax = max(rmax, replayed);
+		CHECK(verify_crash(&e) == 0, "round %u: crash model (replayed %llu)",
+		      k, (unsigned long long)replayed);
+		CHECK(check_structure(&e) == 0, "round %u: structure after the crash mount", k);
+		for (i = 0; i < post_ops; i++) {
+			ret = workload_step(&e, i);
+			CHECK(ret == 0, "round %u: post-crash op %u: %d", k, i, ret);
+		}
+		CHECK(do_unmount(&e) == 0, "round %u: clean unmount", k);
+		CHECK(do_mount(&e) == 0, "round %u: remount", k);
+		CHECK(verify_all(&e) == 0, "round %u: verify after the clean remount (replayed %llu at the crash mount)",
+		      k, (unsigned long long)replayed);
+		CHECK(check_structure(&e) == 0, "round %u: structure after the clean remount", k);
+	}
+	fprintf(stderr, "  crash cycle: %u rounds, largest replay %llu entries, %llu erases, %llu programs\n",
+		rounds, (unsigned long long)rmax, (unsigned long long)e.sim->nerase,
+		(unsigned long long)e.sim->nprog);
+	env_free(&e);
+	return 0;
+}
+
+/* the iPad's raw partition and module defaults: 128 x 128 x 16 KiB, 4 KiB sectors */
+static const struct crash_cfg crash_ipad = {
+	.page = 16384, .ppb = 128, .nblk = 128, .sec = 4096,
+	.par = { .memdelta_max = 16384 },
+	.nops = 6000, .seed = 33,
+};
+
+static int t_crash_cycle_ipad(void)
+{
+	return t_crash_cycle(&crash_ipad, 12, 3000);
+}
+
+/* replays close to memdelta_max, so the first commits after recovery are forced by it */
+static const struct crash_cfg crash_ipad_tight = {
+	.page = 16384, .ppb = 128, .nblk = 128, .sec = 4096,
+	.par = { .memdelta_max = 4096 },
+	.nops = 3000, .seed = 34,
+};
+
+static int t_crash_cycle_tight(void)
+{
+	return t_crash_cycle(&crash_ipad_tight, 25, 2500);
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -1281,13 +1685,20 @@ static const struct tdef tests[] = {
 	{ "torn_contents", t_torn_contents },
 	{ "bad_blocks", t_bad_blocks },
 	{ "wedged_erase", t_wedged_erase },
+	{ "format_guards", t_format_guards },
+	{ "bad_persist", t_bad_persist },
 	{ "read_errors", t_read_errors },
 	{ "wear", t_wear },
+	{ "extents", t_extents },
+	{ "wear_busy", t_wear_busy },
 	{ "crash_sweep_small", t_crash_sweep_small },
+	{ "crash_sweep_wl", t_crash_sweep_wl },
 	{ "crash_sweep_spp1", t_crash_sweep_spp1 },
 	{ "crash_sweep_mount", t_crash_sweep_mount },
 	{ "crash_long_small", t_crash_long_small },
 	{ "crash_long_spp1", t_crash_long_spp1 },
+	{ "crash_cycle_ipad", t_crash_cycle_ipad },
+	{ "crash_cycle_tight", t_crash_cycle_tight },
 };
 
 int main(int argc, char **argv)

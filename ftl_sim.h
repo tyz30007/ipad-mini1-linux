@@ -28,6 +28,8 @@ struct ftl_sim {
 	u32 *next_prog;		/* per block: lowest page that may be programmed */
 	u8 *bad;		/* per block: 1 = bad (factory or marked) */
 	u8 *erase_torn;		/* per block: interrupted erase */
+	u8 *marked;		/* per block: bad by markbad (not factory) */
+	u32 *blk_erases;	/* per block: completed erases */
 	u32 rnd;
 
 	bool dead;		/* power is off */
@@ -53,6 +55,8 @@ void ftl_sim_destroy(struct ftl_sim *sim);
 void ftl_sim_cut_after(struct ftl_sim *sim, s64 ops);
 void ftl_sim_power_on(struct ftl_sim *sim);
 void ftl_sim_set_bad(struct ftl_sim *sim, u32 blk);
+/* Drop every markbad (keep factory bad), as apple_mtd does at each attach. */
+void ftl_sim_forget_marks(struct ftl_sim *sim);
 u8 *ftl_sim_page(struct ftl_sim *sim, u32 page);
 
 extern const struct ftl_nand_ops ftl_sim_ops;

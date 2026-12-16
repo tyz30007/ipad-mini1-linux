@@ -42,8 +42,10 @@ struct ftl_sim *ftl_sim_create(u32 page_size, u32 ppb, u32 nblocks, u32 seed)
 	sim->next_prog = ftl_vzalloc(sizeof(u32) * nblocks);
 	sim->bad = ftl_vzalloc(nblocks);
 	sim->erase_torn = ftl_vzalloc(nblocks);
+	sim->marked = ftl_vzalloc(nblocks);
+	sim->blk_erases = ftl_vzalloc(sizeof(u32) * nblocks);
 	if (!sim->mem || !sim->pstate || !sim->torn_ecc || !sim->next_prog ||
-	    !sim->bad || !sim->erase_torn) {
+	    !sim->bad || !sim->erase_torn || !sim->marked || !sim->blk_erases) {
 		ftl_sim_destroy(sim);
 		return NULL;
 	}
@@ -69,6 +71,8 @@ void ftl_sim_destroy(struct ftl_sim *sim)
 	ftl_vfree(sim->next_prog);
 	ftl_vfree(sim->bad);
 	ftl_vfree(sim->erase_torn);
+	ftl_vfree(sim->marked);
+	ftl_vfree(sim->blk_erases);
 	ftl_vfree(sim);
 }
 
@@ -226,6 +230,7 @@ static int sim_erase(void *ctx, u32 blk)
 		return -EIO;
 	}
 	sim->nerase++;
+	sim->blk_erases[blk]++;
 	memset(ftl_sim_page(sim, first), 0xff, (size_t)sim->ppb * sim->page_size);
 	memset(sim->pstate + first, SIM_ERASED, sim->ppb);
 	memset(sim->torn_ecc + first, 0, sim->ppb);
@@ -248,7 +253,19 @@ static int sim_markbad(void *ctx, u32 blk)
 	if (sim->dead)
 		return -EIO;
 	sim->bad[blk] = 1;
+	sim->marked[blk] = 1;
 	return 0;
+}
+
+void ftl_sim_forget_marks(struct ftl_sim *sim)
+{
+	u32 b;
+
+	for (b = 0; b < sim->nblocks; b++)
+		if (sim->marked[b]) {
+			sim->marked[b] = 0;
+			sim->bad[b] = 0;
+		}
 }
 
 const struct ftl_nand_ops ftl_sim_ops = {

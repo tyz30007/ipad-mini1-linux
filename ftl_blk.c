@@ -67,6 +67,10 @@ static unsigned int p_node_cap;
 module_param_named(node_cap, p_node_cap, uint, 0444);
 MODULE_PARM_DESC(node_cap, "B-tree fan-out override (testing, format only)");
 
+static unsigned int p_wl_spread;
+module_param_named(wl_spread, p_wl_spread, uint, 0444);
+MODULE_PARM_DESC(wl_spread, "Static wear levelling: relocate the least-worn closed block once the erase-count spread exceeds this (0 = 64)");
+
 static unsigned int p_user_sectors;
 module_param_named(user_sectors, p_user_sectors, uint, 0444);
 MODULE_PARM_DESC(user_sectors, "Exported size override in sectors (testing, format only)");
@@ -93,12 +97,65 @@ static struct cowftl_dev *cowftl;
 
 /* ---- raw page layer: MTD ------------------------------------------------------ */
 
+/*
+ * Test-only power cut on a real MTD: "echo N > .../cut_after" makes the Nth
+ * program or erase from now, and every NAND operation after it, fail without
+ * reaching the flash, as if the power went between two operations. Only a
+ * module reload brings the "power" back. A real cut can also tear the page
+ * being programmed; cowftl_simmtd covers that, a real MTD cannot fake it.
+ */
+static atomic_t cut_left = ATOMIC_INIT(0);	/* 0: disarmed */
+static atomic_t cut_dead = ATOMIC_INIT(0);
+
+static int cut_set(const char *val, const struct kernel_param *kp)
+{
+	int n, ret = kstrtoint(val, 0, &n);
+
+	if (ret)
+		return ret;
+	if (n < 0)
+		return -EINVAL;
+	atomic_set(&cut_left, n);
+	if (n)
+		pr_notice("cowftl: test power cut armed after %d program/erase ops\n", n);
+	return 0;
+}
+
+static int cut_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d dead=%d\n", atomic_read(&cut_left), atomic_read(&cut_dead));
+}
+
+static const struct kernel_param_ops cut_ops = { .set = cut_set, .get = cut_get };
+module_param_cb(cut_after, &cut_ops, NULL, 0644);
+MODULE_PARM_DESC(cut_after, "Testing: the Nth program/erase from now and all NAND I/O after it fail (power cut)");
+
+static bool mtdb_dead(void)
+{
+	return atomic_read(&cut_dead);
+}
+
+/* true when this program/erase is the one the test power cut stops */
+static bool mtdb_cut(void)
+{
+	if (mtdb_dead())
+		return true;
+	if (atomic_read(&cut_left) > 0 && atomic_dec_and_test(&cut_left)) {
+		atomic_set(&cut_dead, 1);
+		pr_notice("cowftl: test power cut: NAND I/O fails from here until reload\n");
+		return true;
+	}
+	return false;
+}
+
 static int mtdb_read(void *ctx, u32 page, u32 off, void *buf, u32 len)
 {
 	struct mtd_info *mtd = ctx;
 	size_t retlen = 0;
 	int ret;
 
+	if (mtdb_dead())
+		return -EIO;
 	ret = mtd_read(mtd, (loff_t)page * mtd->writesize + off, len, &retlen, buf);
 	if (ret == -EUCLEAN)
 		return 1;	/* corrected: the FTL schedules a scrub */
@@ -113,6 +170,8 @@ static int mtdb_prog(void *ctx, u32 page, const void *buf)
 	size_t retlen = 0;
 	int ret;
 
+	if (mtdb_cut())
+		return -EIO;
 	ret = mtd_write(mtd, (loff_t)page * mtd->writesize, mtd->writesize,
 			&retlen, buf);
 	if (ret)
@@ -128,6 +187,8 @@ static int mtdb_erase(void *ctx, u32 blk)
 		.len = mtd->erasesize,
 	};
 
+	if (mtdb_cut())
+		return -EIO;
 	return mtd_erase(mtd, &ei);
 }
 
@@ -135,6 +196,8 @@ static int mtdb_isbad(void *ctx, u32 blk)
 {
 	struct mtd_info *mtd = ctx;
 
+	if (mtdb_dead())
+		return -EIO;
 	return mtd_block_isbad(mtd, (loff_t)blk * mtd->erasesize);
 }
 
@@ -142,6 +205,8 @@ static int mtdb_markbad(void *ctx, u32 blk)
 {
 	struct mtd_info *mtd = ctx;
 
+	if (mtdb_dead())
+		return -EIO;	/* a test cut must never mark a real block bad */
 	return mtd_block_markbad(mtd, (loff_t)blk * mtd->erasesize);
 }
 
@@ -356,6 +421,10 @@ static int stats_show(struct seq_file *m, void *v)
 		   s->gc_node_blocks, s->gc_moved, s->walk_p2l);
 	seq_printf(m, "replayed %llu barriers %llu scrub %llu ncache hit %llu miss %llu\n",
 		   s->replayed, s->log_barriers, s->scrub_marks, s->nc_hit, s->nc_miss);
+	seq_printf(m, "free-block markers %llu, bad blocks kept from the EC table %llu\n",
+		   s->prog_mark, s->bad_kept);
+	seq_printf(m, "wear levelling: %llu blocks moved, spread limit %u\n",
+		   s->wl_moves, ftl->par.wl_spread);
 	mutex_unlock(&ftl->lock);
 	return 0;
 }
@@ -397,10 +466,19 @@ static int cowftl_open_ftl(struct cowftl_dev *dev)
 		.op_percent = p_op,
 		.node_cap = p_node_cap,
 		.user_sectors = p_user_sectors,
+		.wl_spread = p_wl_spread,
+		.mark_free = true,
 	};
 	struct ftl_geo geo;
 	u32 sec;
 	int ret;
+
+	/* the iPad's UBI root and boot slot: never, whatever the parameters say */
+	if (!strcmp(mtd->name, "apple-nand") || !strcmp(mtd->name, "apple-nand-reserved")) {
+		pr_err("cowftl: %s is the iPad's UBI root or boot slot: refusing it (use apple-nand-raw)\n",
+		       mtd->name);
+		return -EPERM;
+	}
 
 	if (mtd->type != MTD_NANDFLASH && mtd->type != MTD_MLCNANDFLASH) {
 		pr_err("cowftl: %s is not NAND (type %u)\n", mtd->name, mtd->type);

@@ -8,16 +8,19 @@
 # can only take down the guest. Results: build/vm-results/.
 #
 #   make kmod && tests/vmtest.sh [ITERATIONS]
+#   GUEST=vm-powerloss.sh SEED=n TIMEOUT=s tests/vmtest.sh ROUNDS
+#       (the iPad power-loss rounds; needs build/alpine-root, see that script)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 KVER=${KVER:-$(uname -r)}
 KDIR=/usr/lib/modules/$KVER
-OUT=$ROOT/build/vm-results
+GUEST=${GUEST:-vm-guest.sh}
+OUT=${OUT:-$ROOT/build/vm-results}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/cowftl-vm.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT"
-rm -f "${OUT:?}"/*
+rm -rf "${OUT:?}"/*
 [ -f "$ROOT/build/kmod-host/cowftl.ko" ] || { echo "run make kmod first"; exit 1; }
 
 R=$WORK/initramfs
@@ -52,10 +55,10 @@ EOF
 chmod +x "$R/init"
 (cd "$R" && find . | cpio -o -H newc --quiet) | gzip -1 > "$WORK/initramfs.gz"
 
-timeout 2400 qemu-system-x86_64 \
+timeout "${TIMEOUT:-2400}" qemu-system-x86_64 \
     -enable-kvm -cpu host -smp 2 -m 2048 -nographic -no-reboot \
     -kernel "$KDIR/vmlinuz" -initrd "$WORK/initramfs.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 loglevel=4 log_buf_len=16M GUEST_SCRIPT=$HERE/vm-guest.sh COWFTL_SRC=$ROOT/build/kmod-host CUTS=${1:-10}" \
+    -append "console=ttyS0 rdinit=/init panic=-1 loglevel=4 log_buf_len=16M GUEST_SCRIPT=$HERE/$GUEST COWFTL_SRC=$ROOT/build/kmod-host MTDUTILS=$ROOT/build/mtd-utils/usr/bin ALPINE=$ROOT/build/alpine-root SEED=${SEED:-6} CUTS=${1:-10}" \
     -virtfs local,path=/,mount_tag=hostroot,security_model=none,readonly=on,multidevs=remap \
     -virtfs local,path="$OUT",mount_tag=out,security_model=none,multidevs=remap \
     > "$OUT/console.log" 2>&1 || true

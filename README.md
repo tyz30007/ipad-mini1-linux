@@ -12,10 +12,13 @@ are kept in RAM and in a small append-only log, and are folded into the tree
 in sorted batches. A power cut at any moment loses nothing that was flushed.
 
 **Status:** built and tested on the simulator (userspace, x86-64 and ARMv7
-under qemu), as kernel modules in a KVM guest running this PC's kernel, and
-**on the iPad itself** (its own 6.12 kernel, build #47) with a RAM-backed
-simulated NAND of the iPad's real SLC geometry. It has not written the iPad's
-NAND: that needs a separate go-ahead (see "Getting onto the iPad").
+under qemu), as kernel modules in a KVM guest running this PC's kernel, **on
+the iPad** with a RAM-backed simulated NAND of its real SLC geometry, and
+**on the iPad's real raw NAND** (2026-12-15, kernel #48): 128 SLC eraseblocks
+(256 MiB) split off the UBI root with `apple_ftl.mtd_raw=128`, 126/126 checks
+including 20 power cuts (see "On the iPad's real NAND"). Format v2 (extents,
+wear levelling under load) on kernel #49, 2026-12-16: RAM run 229/229, real
+NAND 126/126.
 
 ## Files
 
@@ -76,6 +79,14 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
   copy, so new PPAs propagate bottom-up. An underfull node absorbs its right
   sibling while still open (merge); empty nodes disappear; the root splits
   upward or collapses. No recursion anywhere (checked, see below).
+* **Extent leaves** (format v2). A leaf entry is `(lba, ppa, len)`: sectors
+  `lba..lba+len-1` live at `ppa..ppa+len-1`, inside one data block. The merge
+  splits a run where a delta lands in it (head, the new sector, tail) and joins
+  every pair of runs that continue each other, so a sequentially written file
+  costs one entry per data block (508 sectors on the iPad) instead of one per
+  4 KiB sector: 20,000 sequential sectors fit in one leaf instead of 17.
+  memdelta and the log stay per sector; walks expand runs, so accounting and
+  GC see sectors as before. 12-byte entries: fan-out 1,362 per 16 KiB node.
 * **Commit.** Sweep → erase-count table pages → one superblock page
   (`root_ppa`, `depth`, `committed_epoch`, log tail/seq/prev, next log block,
   EC page list). Superblocks are appended to one of two anchor blocks (first
@@ -95,8 +106,15 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
   conditional remap, the log is synced, then the block is released. Node
   blocks: live nodes are found by their first key and re-written by forcing
   their paths into the next sweep. Allocation always takes the least-worn free
-  block (dynamic wear levelling); idle maintenance moves cold data whose
-  block lags the most-worn one (static wear levelling).
+  block (dynamic wear levelling).
+* **Static wear levelling.** When the erase-count spread between the most-worn
+  usable block and the least-worn closed block (data or nodes) exceeds
+  `wl_spread` (module parameter, default 64), that block is relocated: its data
+  through a third write stream that opens the *most*-worn free block (cold data
+  lets it rest), and the freed block rejoins the pool. Checked when idle and,
+  because a busy device never idles, every 16 erases. The first version ran
+  only when idle, and the iPad's power-loss rounds never were: their raw dumps
+  showed erase counts 1..176 with one data block stuck at 28 (`ecdump.py`).
 * **Bad blocks.** A program failure retires the block (its data is moved by
   GC first). A failed erase only makes the block a suspect: it is marked bad
   on flash once a later erase succeeds, proving the device works. Three
@@ -128,7 +146,7 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
   Everything else runs in one ordered `WQ_MEM_RECLAIM` workqueue inside
   `memalloc_noio_save()`. Nothing is allocated after mount.
 * Stack: GCC's own call graph of the ARM modules (`make callgraph`) has no
-  cycles. The worst path from a work item is **1016 bytes over 20 frames**
+  cycles. The worst path from a work item is **1088 bytes over 21 frames**
   (write → GC → log sync → commit → split → allocation → erase), leaving ~7 KB
   for MTD and the driver below.
 
@@ -145,9 +163,10 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
    same (log entries are durable). The tree is folded at the memdelta
    watermark, at the log budget (`log_max_blocks`), for node GC and at
    unmount. Folding on every ext4 flush would throw the batching away.
-3. **Point mappings, not extents.** Leaves hold `(lba, ppa)` pairs, 2044 per
-   16 KiB node. Extents would shrink the tree for sequential data and are the
-   obvious next step.
+3. **Extents in the tree only.** Leaves hold runs; memdelta and the delta log
+   stay one entry per sector, where coalescing overwrites matters more than
+   size. (Format v1, one leaf entry per sector, is refused at mount with a
+   message: reformat.)
 4. **Merges happen in the sweep** (absorb the right sibling), in the worker,
    not as a separate pass. **BARRIER/CHECKPOINT_REF are log entry types**, not
    memdelta states. memdelta also has a RAM-only `TOUCH` used by node GC.
@@ -156,8 +175,8 @@ the harness. There is no assembly: nothing here is CPU-bound enough to need it
 
 ## Tests and results (2026-12-15)
 
-`make test` (x86-64, ASan + UBSan + LeakSanitizer): **23 tests, 0 failed,
-~12.6 M checks**. `make test-arm` runs the same harness as an ARMv7 static
+`make test` (x86-64, ASan + UBSan + LeakSanitizer): **30 tests, 0 failed,
+~35.4 M checks** (20 min on this PC). `make test-arm` runs the same harness as an ARMv7 static
 binary under qemu-arm (Cortex-A9 model). For the 18 deterministic tests the
 op-by-op NAND trace (946,578 reads/programs/erases, each with the CRC of the
 data) is byte-identical between x86-64 and ARMv7.
@@ -179,16 +198,24 @@ out-of-order program, program after torn erase) and zero WARNs.
 | bad_blocks, read_errors | factory bad blocks incl. block 0, 8 program failures, erase failure (marked once another erase works), ECC-corrected → scrub, uncorrectable → -EIO |
 | wedged_erase | every erase fails: read-only after 3, **no block marked bad**; fine again on the next mount |
 | dma_rules, unaligned | stack/heap/misaligned/overrun buffers refused; parsing at offsets 0–7 |
-| anchor_pingpong, wear | 100 commits over both anchors; static WL keeps erase counts within 84..92 after 54 k hot writes |
+| anchor_pingpong, wear | 100 commits over both anchors; static WL keeps erase counts within 38..46 after 48 k hot writes (WL called directly) |
+| wear_busy | the kernel's view: only the busy worker's `ftl_maintain()`, never idle, cold data everywhere: spread stays within `wl_spread` + 8 (25..46 at 16; before the fix 1..129; cold copies parked on the least-worn block instead: 24..54, fails) |
+| extents | 20,000 sequential 4 KiB sectors in **1 leaf** (17 as points), then lone overwrites/trims split runs, a sequential rewrite joins them, remount |
+| crash_sweep_wl | power cut at every NAND operation inside the 11 workload steps that moved a cold block (210 cut points, 32 s); a full sweep of the same workload (every op, ~4,900 cut points, 10 min) passed once too |
 | crash_sweep_* | **power cut at every one of 1,645 / 2,921 NAND operations** of a workload with commits, GC (data and node), log block switches and an anchor switch; torn op lands nothing, part or all |
 | crash_sweep_mount | as above plus a second cut during the recovery mount |
 | crash_long_* | 300 cuts each on one volume without reformatting |
 
-**Mutation testing** (`make mutate`): 14 deliberately re-introduced bugs
+**Mutation testing** (`make mutate`): 24 deliberately re-introduced bugs
 (erase before log sync, trusting torn or stale log pages, logging before
 programming, no anchor switch after mount, count drift, GC resurrecting old
-data, marking bad on the first failed erase, never marking it, ...); the suite
-must fail on each: **14/14 caught**. The first round
+data, marking bad on the first failed erase, never marking it, ...; for
+extents: a split run's tail mapped to the wrong sectors, a lookup that ignores
+run length, runs joined by lba alone; for wear levelling: only when idle,
+cold copies onto the least-worn block, copies without liveness checks); the
+suite must fail on each: **24/24 caught**. The wear-levelling stream's
+program-time liveness check alone is masked by the read-time check it shares
+with GC, so that mutation removes both (as for GC). The first round
 caught 9/15. Two misses were real test gaps, now closed by
 `reuse_before_sync` and `stale_log_page`. Two were equivalent mutations (the
 B-tree routing clamps, so they only cost work) and were dropped. Two GC
@@ -207,7 +234,7 @@ checked: the cut fired, the FTL recovered, exact accounting, ext4 journal
 replay, `e2fsck -fn` clean, every file synced before any cut still matches its
 sha256. Same on the kernel's own `nandsim` (2 KiB pages, OOB, ECC). No
 WARN/BUG/hung task in a kernel log that is checked not to have wrapped.
-Result: **135/135**, see `build/vm-results/guest.log`.
+Result: **177/177** with the v2 (extents) module, see `build/vm-results/guest.log`.
 
 **On the iPad** (`tests/ipad-run.sh`, 2026-12-15, kernel #47, nothing written
 to NAND): `cowftl_simmtd` in RAM with the real SLC geometry (16 KiB pages,
@@ -224,6 +251,13 @@ no WARN/BUG/Oops in the run's complete kernel log (followed via `/dev/kmsg`,
 sequence numbers gap-free, because the ring buffer wraps during a run). The
 UBI root hashed identically (14,090 files) before and after.
 
+Format v2 (extents, busy wear levelling) on kernel #49 (#48 + PR #110's
+cpufreq driver, ondemand 500/1000 MHz), 2026-12-16: the same script,
+**229/229** with CUTS=40 (12 forced; replays up to 5,016 entries, attach
+0.02–0.04 s) and 79/79 with the default CUTS=10; no WARN/BUG/Oops; the root
+hashed identically (14,112 files, `tests/ipad-roothash.sh`) before and after.
+Logs: `build/ipad-ram-v2/`.
+
 That run is also where the bad-block rule above came from. The first iPad run
 logged two "block N marked bad" per cut: after the cut every erase failed, and
 the FTL marked two good blocks bad before its three-strikes rule went
@@ -238,11 +272,17 @@ writes over the whole, full volume):
 
 | op_percent | exported | seq. fill | random 4K, fsync/64 | random 4K, fsync/1 |
 |---|---|---|---|---|
-| 0 | 84.1% | WA 1.03 | WA 6.65 | WA 17.9 |
-| **7 (default)** | 78.5% | WA 1.03 | WA 3.74 | WA 13.1 |
-| 20 | 68.2% | WA 1.03 | WA 2.16 | WA 10.9 |
+| 0 | 83.7% | WA 1.02 | WA 6.34 | WA 17.7 |
+| **7 (default)** | 77.8% | WA 1.02 | WA 3.65 | WA 13.2 |
+| 20 | 67.0% | WA 1.02 | WA 2.10 | WA 11.1 |
 
-* RAM: 2.43 MiB at these settings (most of it sweep buffers), fixed at mount.
+(Format v2, extents. The sequential fill now writes 6 tree node pages for
+398 MiB, depth 1; with one leaf entry per sector it was 77, depth 2. The
+exported size is ~0.7% lower than v1: one more open block for the
+wear-levelling stream.)
+
+* RAM: 2.95 MiB at these settings (v1: 2.43; the leaf-level sweep buffers
+  hold two extents per delta and entries are 12 bytes), fixed at mount.
 * fsync per 4 KiB write is the worst case: each flush programs a 16 KiB page
   for one 4 KiB sector plus a log page (the iPad's MTD has no OOB to
   piggy-back metadata on). ext4 with `discard` lowers the GC share.
@@ -275,23 +315,245 @@ full tree + accounting check). Parameters: `memdelta_max`, `op_percent`
 (format), `sec_size` (format), `writeback_ms` (max age of unflushed writes),
 `ro`.
 
-## Getting onto the iPad (not done: needs a go-ahead naming the NAND write)
+## On the iPad's real NAND (2026-12-15)
 
-The iPad's whole former FTL area is the UBI root (`ubi0:rootfs`), and the
-`mtd_area=reserved` area is 6 blocks, too small (cowftl needs ≥ 16 + its
-reserve). Ways to run it there, least invasive first:
+**Layout.** UBI had every block and no free LEBs (no gluebi either), so the
+root was re-created one size smaller: kernel #48's apple_mtd splits the FTL
+area with `apple_ftl.mtd_raw=128` into `apple-nand` (eraseblocks 0..4084, the
+UBI root) and `apple-nand-raw` (4085..4212, 256 MiB, cowftl). Procedure and
+tools: `~/ipad-mini1/stage4/cowftl-raw/` (`runbook.sh` check / backup /
+recreate / boot / slot / detach, `verify.py`, `acm.py`). From a RAM-root boot
+(#48, NAND read-only): tar + stat/sha256 manifest of the root, verified
+IDENTICAL; ubiformat of the 4085-block part, restore, verified IDENTICAL again
+(18,473 entries, every owner/mode/mtime/link/hash, plus the one
+`security.capability` xattr busybox tar drops); `/boot` and the boot slot carry
+the split command line (slot dumped and booted in the host simulator).
 
-1. **On a UBI volume via gluebi.** Rebuild the kernel with
-   `CONFIG_MTD_UBI_GLUEBI=y` (currently not set), create a small volume, run
-   cowftl on its MTD. The existing root is untouched, but it still writes NAND
-   (through UBI), so it needs the go-ahead. UBI already does wear levelling and
-   bad blocks, so this tests the code on the real CPU, memory and kernel, not
-   the raw-NAND path.
-2. **A raw MTD region.** Shrink or relocate part of the UBI area so apple_mtd
-   can expose a dedicated range. That is a partition-layout change on the
-   only system the iPad has: a separate, explicit decision.
+**Fastmap is off, on purpose.** The Pico's backup loader attaches the whole
+area read-only. With a fastmap from the 4085-block part it falls back to a full
+scan, which must erase the stale fastmap anchor, which read-only cannot: the
+attach fails (EROFS). The split command line therefore has no
+`ubi.fm_autoconvert=1`, and the fastmap was removed with one `ubiattach -f`.
+Cost: the root attach at boot is a full scan, 12.0 s instead of 1.3 s. The
+loader's view was re-tested on the real NAND afterwards (18 s, `/boot` read).
+Never boot a kernel or command line without the split that attaches UBI
+read-write: UBI puts blocks without UBI headers on its erase list and would
+wipe and absorb cowftl's 128 blocks (reproduced in KVM, `vm-guest.sh` §7).
 
-Done before either: the ARM kernel build of the code on the iPad's own kernel
-with RAM-backed NAND (above). What that cannot show is the real controller:
-apple_ppn's timing, its error statuses (0x42 scrub, 0x61, 0x51 after an
-abandoned write) as cowftl sees them through apple_mtd, and real power loss.
+**Run 1** (`tests/ipad-nand.sh`, CUTS=20, the same script passed in KVM on
+nandsim beside a busy UBIFS first): 126 passed, 0 failed.
+
+| | |
+|---|---|
+| format (128 erases, 117 free-block markers) | 0.8 s, 173 MiB exported |
+| raw O_DIRECT, 57 MiB | write+fsync 8.3 MiB/s, read+compare 7.4 MiB/s |
+| ext4 fill 87 MiB, detach, attach | attach 0.09 s, e2fsck clean, 33/33 files |
+| power cuts under ext4 (`cut_after` hook) | 20/20 recovered, replays 52..9,470 entries, attach 0.10..0.39 s, e2fsck clean, all synced files intact every time (final: 656) |
+| kernel log | no WARN/BUG/Oops, no UBI/UBIFS error on the root, 0 blocks marked bad, 0 alignment fixups |
+
+The cuts are cowftl's test hook on the MTD backend (`cut_after=N`: the Nth
+program/erase and all NAND I/O after it fail without reaching the flash), so
+the power goes between two NAND operations; torn pages are covered by the
+simulator only.
+
+**Run 2, format v2** (2026-12-16, kernel #49). A v2 module refuses the old v1
+volume and never formats over an existing one, so the region was erased first
+with `tests/ipad-erase-raw.sh` (exact `/proc/mtd` lines for the split, cowftl
+not loaded, no UBI header, `flash_erase /dev/mtd1 0 0`, then all 256 MiB read
+back as 0xff; 30 s). The v1 volume's last state is kept as
+`build/ipad-raw/pl/raw-after-verify-16.img` (the partition hashed identical
+to it right before the erase). Then the same `ipad-nand.sh`, CUTS=20:
+**126 passed, 0 failed**.
+
+| | |
+|---|---|
+| format (128 erases, 117 free-block markers) | 0.8 s, 171 MiB exported (v1: 173) |
+| raw O_DIRECT, 57 MiB | write+fsync 8.3 MiB/s, read+compare 7.0 MiB/s |
+| ext4 fill 85 MiB, detach, attach | attach 0.06 s, e2fsck clean, 38/38 files |
+| power cuts under ext4 (`cut_after` hook) | 20/20 recovered, replays 636..8,687 entries, attach 0.10..0.35 s, e2fsck clean, all synced files intact every time (final: 656) |
+| kernel log | no WARN/BUG/Oops, no UBI/UBIFS error on the root, 0 blocks marked bad, 0 alignment fixups |
+
+The UBI root hashed identically (14,112 files) before the RAM run, after it
+and after this run. The partition now holds this run's v2 volume (ext4 with
+its files); the power-loss rounds start their next series with `write N
+fresh`. Logs: `build/ipad-raw/ipad-nand-run2-v2.log`,
+`ipad-nand-kmsg-run2-v2.txt`.
+
+**Real power loss** (`tests/ipad-powerloss.sh`, `pl_drive.py`, `pl_expect.py`):
+the iPad writes files to ext4 on cowftl non-stop and streams `SYNCED sha name`
+for every file whose fsync (busybox `sync FILE... DIR`) returned. The record lives on the PC, which
+fsyncs it before acknowledging any deletion batch, so the iPad never deletes a
+file the PC has not recorded as deleted. The owner cuts the power with the DFU
+combo (Power + Home until black: a hard SoC reset, the NAND possibly
+mid-program); after the Pico boots Linux again, `verify` re-attaches cowftl and
+every recorded file must be intact.
+
+| round | cut after | synced / deleted | replayed, attach | result |
+|---|---|---|---|---|
+| 1 | 45 s | 936 / 800 | 1,766 entries, 0.22 s | 652/652 intact, e2fsck clean |
+| 2 | 44 s | (record incomplete) | 3,864, 0.31 s | harness fault, see below; 524/524 checkable intact |
+| 4 | 35 s | 660 / 600 | 13,404, 0.76 s | 644/644 intact, e2fsck clean |
+| 5 | 8 min, GC-heavy at 72% full | 8,460 / 8,600 | 14,262, 0.79 s | 616/616 intact, e2fsck clean |
+| 6 | 50 s, `-o discard` | 1,020 / 400 | 8,581, 0.36 s | **FAILED: 600 files lost, see below** |
+| 7 | (clean-stop dry run, fresh volume: baseline for the image check) | 588 / 0 | - | 588/588 |
+| 8 | 25 min, discard, 133 deletion batches | 26,628 / 26,600 | 17,799, 0.91 s | 620/620 intact, e2fsck clean |
+| 9 | 3 min, discard | 3,684 / 3,600 | 4,398, 0.36 s | 704/704 intact, e2fsck clean |
+| 10 | 3 min, discard; started after a backup-loader boot | 3,360 / 3,400 | 3,773, 0.36 s | 664/664 intact, e2fsck clean |
+| 11 | 90 s, discard; started after 68 min unplugged on battery | 1,640 / 1,800 | 10,613, 0.37 s | 588/588 intact, e2fsck clean |
+| 12 | 12.5 min, discard; started after a backup-loader boot + verify | 13,660 / 13,600 | 17,875, 0.72 s | 648/648 intact, e2fsck clean |
+| 13 | 2 h 11 min, discard, 707 deletion batches (~17 GiB written, files 1..256 KiB) | 141,260 / 141,400 | 12,293, 0.96 s | 604/604 intact, e2fsck clean |
+| 14 | 85 s, discard | 1,568 / 1,600 | 2,860, 0.29 s | 667/667 intact, e2fsck clean |
+| 15 | 8 min, no discard, GC-heavy from 78% full: **retest of round 5** (boot-slot read before verify, as after round 5) | 8,348 / 8,600 | 264, 0.18 s | 603/603 intact, e2fsck clean |
+| 16 | 90 s, discard: **retest of round 6** (started 68 min after verify-15, 59 min of it unplugged on battery) | 1,624 / 1,600 | 4,913, 0.28 s | 627/627 intact, e2fsck clean (backup-loader boot) |
+
+Real power loss on format v1 (kernel #48): **14 rounds, 13 clean** (round 2's
+fault was the harness's), **1 unexplained loss (round 6)**.
+
+**Open: round 6 lost acknowledged data.** The 616 files verify-5 had read
+back intact included p5_7845..p5_8444; round 6's first (recorded, acknowledged)
+deletion batch already began at p5_8445, so those 600 (exactly 3 x 200, the
+oldest 600 in creation order) were gone, and nothing in either record deletes
+them. Round 6 reported 67% full at its start where verify-5 left 55%, then
+wrote ~88 MiB before its first >70% deletion trigger: ~600 files' worth of
+space was freed under the writer during its first ~35 s, at a steady 20
+files/s. After round 6 the disk held exactly what round 6's own record says
+(p6_385..1020 + 4 unsynced); e2fsck clean, cowftl's tree/accounting exact.
+
+What has been ruled out since (none reproduces it):
+- big replay then clean detach/attach: `ipad-powerloss.sh repro`, 16 cycles of
+  cowftl's `cut_after` at 2,000..12,000 NAND ops on the real NAND (8 with `-o
+  discard`), replays 443..24,789 entries; every cycle all files intact,
+  e2fsck clean, and the whole 174 MiB device bit-identical (per-MiB SHA-256,
+  O_DIRECT) across detach + attach (`build/ipad-raw/pl/repro-*.log`);
+- simulator: `crash_cycle_ipad` / `crash_cycle_tight` (iPad geometry; crash,
+  replay, writes, clean unmount, remount, verify; 37 rounds);
+- the MTD read cache (program and erase invalidate the master eraseblock),
+  the trim path, the boot-route cmdline (loader boot = /boot/cmdline);
+- live: rounds 8..16 log `SCAN` (file count + oldest) every 40 files, 5,041
+  scans all equal to the record; each round's start hashes the whole device
+  and compares with the previous verify (all SAME, including after a
+  backup-loader boot and after 68 min unplugged, where a raw 256 MiB dump of
+  the region was also bit-identical). The harness now aborts a round before
+  mounting if the device changed, leaving the NAND as found, and raw dumps
+  after each verify are kept (`raw-after-verify-*.img`).
+
+Rounds 15-16 replayed the round 5 -> 6 sequence step for step: a no-discard,
+GC-heavy round cut after 8 min (43 deletion batches, like round 5), a read of
+the boot slot (`boot_slot_dump.sh`) before the verify (done after round 5 and
+at no other time), verify, ~70 min idle with the cable out, no raw-NAND read
+in between (a full read refills the MTD read cache, which every round from 8
+had), then the first discard round, cut at ~90 s. Round 16 started with the
+device identical to verify-15, the same 603 files and 57% full (round 6 had
+jumped from 55% to 67% at this point), and its first deletion began with the
+oldest file, `p15_7746`, at file 136 (round 6: at file 708, 600 files late).
+Not reproduced. What still differed from round 6: round 15's reboot came via
+the slot (round 5's via the backup loader), its replay was 264 entries
+(round 5: 14,262), and round 6 was the volume's first discard mount after
+rounds of non-discard history.
+
+The harness now also stops the round at the first missing file, at the mount
+(count vs the last verify's) or at any `SCAN`, with the volume still mounted
+and cowftl loaded, so a recurrence can be inspected before anything else is
+written.
+
+Not yet reproduced together: the exact round-6 gap (a big replay at the
+verify after a backup-loader boot, then ~1 h idle, then the volume's first
+`-o discard` mount). Until the cause is found or the instrumented rounds
+catch it, treat round 6 as a real failure.
+
+**Format v2 (extents, wear levelling under load), kernel #49, 2026-12-16.**
+Same harness on the v2 volume left by NAND run 2; round 17 reformatted it
+(`write 17 fresh`) as the clean-stop baseline. Rounds alternate plain and
+`-o discard` mounts, round 20 repeats round 6's order (discard straight after
+plain rounds), and from round 21 a lower `wl_spread` (module parameter via the
+script's `KOPTS`) keeps wear levelling moving blocks during the round, so cuts
+land while it relocates. Before every verify the whole 256 MiB region was
+dumped as the cut left it (`raw-after-cut-N.img`), and again after the verify.
+
+| round | mount, wl_spread | writing before the cut | WL moves | synced / deleted | replayed, attach | result |
+|---|---|---|---|---|---|---|
+| 17 | discard, 64 | clean-stop dry run, fresh ext4 | 0 | 532 / 0 | -, 0.07 s | 532/532 |
+| 18 | discard, 64 | 19 min | 0 | 18,872 / 18,800 | 890, 0.36 s | 608/608 intact, e2fsck clean |
+| 19 | plain, 64 | 2 min | 0 | 2,340 / 2,400 | 1,275, 0.18 s | 548/548 intact, e2fsck clean |
+| 20 | discard, 64: round 6's order | 18 min | 0 | 18,524 / 18,400 | 16,415, 1.09 s | 672/672 intact, e2fsck clean |
+| 21 | plain, 8 | 8 min | 52, moving at the cut | 7,356 / 7,400 | 12,341, 1.05 s | 632/632 intact, e2fsck clean |
+| 22 | discard, 8 | 6 min | 17, then converged | 6,396 / 6,400 | 125, 0.13 s | 632/632 intact, e2fsck clean |
+| 23 | plain, 2 | 23 min | 153, moving | 21,868 / 21,800 | 3,769, 0.57 s | 704/704 intact, e2fsck clean |
+| 24 | discard, 2 | 10 min | 21, then converged | 10,200 / 10,200 | 14,940, 0.85 s | 708/708 intact, e2fsck clean |
+| 25 | plain, 2 | 4 min | 18, moving | 4,228 / 4,400 | 158, 0.11 s | 536/536 intact, e2fsck clean |
+| 26 | discard, 2 | 9 min | 26, moving | 8,964 / 8,800 | 17,725, 0.97 s | 700/700 intact, e2fsck clean |
+| 27 | plain, 2 | 10 min | 54, moving | 9,548 / 9,600 | 1,558, 0.28 s | 648/648 intact, e2fsck clean |
+| 28 | discard, 2 | 25 min | 55, then converged | 25,212 / 25,200 | 13,917, 1.00 s | 660/660 intact, e2fsck clean |
+| 29 | plain, 2 | 19 min | 117, moving | 17,516 / 17,600 | 9,013, 0.92 s | 580/580 intact, e2fsck clean |
+| 30 | discard, 2 | clean stop (writer killed) at 4 min | 14 | 3,596 / 3,600 | 0, 0.07 s | 576/576 intact, e2fsck clean |
+
+v2: **12 real cuts, 12 clean**, plus two clean stops; 0 synced files lost
+(155,152 files synced over the series). Every round started with `IMG SAME`
+against the previous verify. After the verifies with more files on disk than
+synced (rounds 20, 21, 22, 23, 28, 30), a read-only listing (`ro,noload`,
+checked by the next round's `IMG SAME`) found only the 4 files written after
+the last SYNCED line, none ever deleted (round 17 had 4 such files too, on a
+volume where nothing had been deleted yet). Tree and accounting exact three
+times per verify, 0 bad blocks, no UBI/ECC error, kernel #49 with
+`mtd_raw=128` after every reset. The UBI root went through 13 hard resets:
+of its 14,112 files only the two test files deliberately replaced and the
+boot counter/log (`/var/lib/p105-boots`, now 81) differ from the morning's
+hashes. Wear levelling on the 120 data/node blocks (EC table read from the
+dumps): spread 35 before round 21, 7 after round 22 (limit 8), 3 after round
+23, 2 between closed blocks after round 24 (limit 2); final erase counts
+131..141. Round 6 is **not** reproduced and stays open, so this is still not
+a power-loss-safety claim.
+
+Observed along the way (no data impact, for later):
+- the debugfs `ec min..max` line includes the six spare anchor-area blocks
+  (2..7, erase count 1) and open/log blocks, which wear levelling skips by
+  design, so it overstates the spread; show the closed data/node range;
+- a stream that writes rarely (most likely the GC stream in discard rounds)
+  can keep a half-full open block for a whole round (block 69: 48 pages,
+  erase count 100 while the rest went to ~120), and open blocks are
+  outside wear levelling; it rejoins the pool as the least-worn block once
+  closed;
+- erases after the last commit are not in the on-flash EC table, so a cut
+  can lose a block's latest erase count (round 21: 49 live, 48 after).
+
+**The same rounds, many times, in KVM** (`tests/vm-powerloss.sh`, run as
+`GUEST=vm-powerloss.sh SEED=n tests/vmtest.sh ROUNDS`). The guest runs
+`ipad-powerloss.sh` itself, under the iPad's own userland (Alpine's busybox
+1.37 and e2fsprogs, chrooted), on an MTD named `apple-nand-raw` with the
+iPad's geometry (16 KiB pages, 128-page blocks, 128 blocks), with the same
+write/verify/start-check sequence and `pl_expect.py` record. The cut:
+`cowftl_simmtd` stops every NAND operation after a random 300..80,000
+program/erase ops (log-uniform, ~35 s to ~8 min of the iPad's writing),
+tearing the one in flight. Histories: fresh volume, 1..6 rounds without
+discard, then 1..3 with discard (each history's first discard round is
+round 6's "first discard mount after non-discard rounds"). Result with the
+v1 module that ran on the iPad: **40/40 rounds clean** over 7 histories
+(26 plain, 14 discard), 0 lost files, all 33 non-fresh start checks SAME. With
+the v2 module (extents, wear levelling under load), another seed: **40/40**
+over 7 histories (24 plain, 16 discard), 38,344 files synced, 0 lost, 33/33
+start checks SAME, no kernel warnings. What KVM does
+not have: the iPad's driver stack (`apple_mtd`, its read cache, `apple_ppn`)
+and a real reset of the SoC and NAND. Its first run also found a harness bug:
+busybox's `sync -f` ignores `syncfs()` errors, so after a cut the writer
+could still record files as SYNCED. The writer now fsyncs each new file and
+the directory (busybox `sync FILE...`), which reports errors. This cannot
+explain round 6: the files it lost had been read back intact by verify-5.
+
+Rounds 0 and 3 were clean-stop dry runs of the harness (512/512, 580/580).
+Every round: tree and accounting exact, no UBI/UBIFS error on the root (it
+needed and completed its own UBIFS recovery each time), 0 bad blocks, erase
+counts 1..176 after round 16. Round 2's 208 "missing" files were the harness's: the
+USB link goes quiet a few seconds before the screen goes black, the writer kept
+going, and its "delete the oldest 200 by mtime" picked round-2 files (no RTC:
+the clock restarts below the previous round's timestamps) in two batches the PC
+never heard of. The disk showed it (p2_673..1072 gone, p2_1073..1156 present:
+a rollback removes the newest files, not a middle range). Fixed by the
+acknowledged deletions and name-ordered victims.
+
+Round 5's reboot came through the Pico's **backup loader** (the slot was
+bit-identical to `slot-48split.img` afterwards and boots in the host simulator,
+so the primary route's miss was transient): a live run of the fallback the
+fastmap decision protects, with whole-area read-only UBI attach 19.5 s, `/boot`
+read, kexec of #48 with the split. Logs: `build/ipad-raw/ipad-nand-run1.log`,
+`ipad-nand-kmsg-run1.txt`; slot images `slot-before.img` (#47),
+`slot-48split.img`.

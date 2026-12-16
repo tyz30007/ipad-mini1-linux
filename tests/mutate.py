@@ -20,7 +20,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRCS = ["ftl_delta.c", "ftl_btree.c", "ftl_meta.c", "ftl_io.c", "ftl_sim.c",
         "user/kcompat.c", "tests/ftl_test.c"]
 TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
-         "stale_log_page", "torn_contents", "bad_blocks", "wedged_erase", "gc_fill", "crash_sweep_small", "crash_long_spp1"]
+         "stale_log_page", "torn_contents", "bad_blocks", "wedged_erase", "format_guards", "bad_persist", "gc_fill", "crash_sweep_small", "crash_long_spp1",
+         "extents", "wear_busy", "crash_sweep_wl"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -79,10 +80,54 @@ MUTATIONS = {
         "\t\tfor (i = 0; i < failures; i++)\n\t\t\tblk_mark_bad(ftl, suspect[i]);\n",
         "",
         "a block whose erase failed stays in use"),
+    "format-over-ubi": ("ftl_meta.c",
+        "\tret = check_not_ubi(ftl);\n\tif (ret)\n\t\treturn ret;\n",
+        "",
+        "format runs over a UBI device (the iPad's root)"),
+    "bad-flag-not-written": ("ftl_meta.c",
+        "\t\t\t\t\t    FTL_EC_BAD : 0),",
+        "\t\t\t\t\t    0 : 0),",
+        "bad blocks are forgotten when the MTD forgets its marks"),
+    "bad-flag-not-loaded": ("ftl_meta.c",
+        "\t\t\tif ((v & FTL_EC_BAD) && bi->state == FTL_BS_FREE) {",
+        "\t\t\tif (0) {",
+        "a stored bad block is used again"),
+    "no-free-markers": ("ftl_meta.c",
+        "\tif (ftl->par.mark_free) {\n\t\tret = mark_free_blocks(ftl);",
+        "\tif (0) {\n\t\tret = mark_free_blocks(ftl);",
+        "free blocks read blank: an old kernel's UBI guard lets UBI take them"),
     "summary-ignored-lba-check": ("ftl_io.c",
         "\t\ts->p2l[idx] = lba;",
         "\t\ts->p2l[idx] = (lba + 1) % ftl->user_sectors;",
         "wrong reverse map: GC must still not move the wrong data"),
+    "extent-tail-not-advanced": ("ftl_btree.c",
+        "\t\t\tcur.key++;\n\t\t\tcur.val++;",
+        "\t\t\tcur.key++;",
+        "the tail of a run split by a delta maps to the wrong sectors"),
+    "extent-lookup-ignores-len": ("ftl_btree.c",
+        "\t\tif (lo && lba - node_key(pg, lo - 1) < node_len(pg, lo - 1))",
+        "\t\tif (lo)",
+        "sectors past the end of a run (trimmed, unwritten) read as mapped"),
+    "extent-merge-ignores-ppa": ("ftl_btree.c",
+        "\t\tif ((u64)t->key + t->len == key && (u64)t->val + t->len == val &&",
+        "\t\tif ((u64)t->key + t->len == key &&",
+        "runs that are adjacent by lba but not by ppa are joined"),
+    "wear-level-only-when-idle": ("ftl_io.c",
+        "\tif (!ret && (idle || ftl->wl_erases >= FTL_WL_INTERVAL)) {",
+        "\tif (!ret && idle) {",
+        "a device that is never idle lets cold data pin its blocks"),
+    # GC and wear levelling share the read-time liveness check, which alone
+    # masks the wear-levelling stream's program-time check: drop both, so only
+    # the GC stream keeps its own.
+    "wear-level-no-liveness-checks": ("ftl_meta.c",
+        "\t\t\tif (cur != ppa)\n\t\t\t\tcontinue;\t/* overwritten or trimmed since */",
+        "",
+        "a wear-levelling copy resurrects overwritten or trimmed data",
+        ("ftl_io.c", "\t\tif (sid != FTL_ST_USER) {", "\t\tif (sid == FTL_ST_GC) {")),
+    "wear-level-to-least-worn": ("ftl_io.c",
+        "\t\tret = ftl_blk_alloc_worn(ftl, FTL_BS_OPEN, FTL_BK_DATA, true, &s->blk);",
+        "\t\tret = ftl_blk_alloc(ftl, FTL_BS_OPEN, FTL_BK_DATA, true, &s->blk);",
+        "cold data lands on the least-worn block and is moved again and again"),
 }
 
 

@@ -113,6 +113,7 @@ int ftl_nand_erase(struct ftl *ftl, u32 blk)
 	ret = ftl->ops->erase(ftl->ctx, blk);
 	ftl->stats.erases++;
 	ftl->bi[blk].ec++;
+	ftl->wl_erases++;
 	return ret;
 }
 
@@ -138,7 +139,9 @@ static void blk_mark_bad(struct ftl *ftl, u32 blk)
 }
 
 /*
- * Allocate (and erase) the free block with the lowest erase count.
+ * Allocate (and erase) a free block: the least worn one, or with @worn the
+ * most worn one (static wear levelling parks cold data there, so the block
+ * rests while the rest of the pool catches up).
  *
  * A failed erase only makes the block a suspect. It is marked bad on flash
  * once a later erase succeeds, which shows the device itself works. Three
@@ -146,8 +149,8 @@ static void blk_mark_bad(struct ftl *ftl, u32 blk)
  * reset), not the blocks: go read-only and mark nothing, so a controller
  * fault never turns good blocks bad for good.
  */
-int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
-		  u32 *out)
+static int blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
+		     bool worn, u32 *out)
 {
 	u32 b, best, i, failures = 0, suspect[3];
 	int ret;
@@ -160,7 +163,9 @@ int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
 		for (b = 0; b < ftl->geo.nblocks; b++) {
 			if (ftl->bi[b].state != FTL_BS_FREE)
 				continue;
-			if (best == FTL_BLK_NONE || ftl->bi[b].ec < ftl->bi[best].ec)
+			if (best == FTL_BLK_NONE ||
+			    (worn ? ftl->bi[b].ec > ftl->bi[best].ec :
+				    ftl->bi[b].ec < ftl->bi[best].ec))
 				best = b;
 		}
 		if (WARN_ON(best == FTL_BLK_NONE))
@@ -191,6 +196,18 @@ int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
 		*out = best;
 		return 0;
 	}
+}
+
+int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
+		  u32 *out)
+{
+	return blk_alloc(ftl, state, kind, may_use_reserve, false, out);
+}
+
+int ftl_blk_alloc_worn(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
+		       u32 *out)
+{
+	return blk_alloc(ftl, state, kind, may_use_reserve, true, out);
 }
 
 void ftl_blk_release(struct ftl *ftl, u32 blk)
@@ -287,7 +304,9 @@ static int write_ec_pages(struct ftl *ftl, u64 seq)
 		memset(pg, 0, ftl->geo.page_size);
 		ftl_hdr_init(ftl, pg, FTL_MAGIC_EC, seq, first, cnt, 0);
 		for (j = 0; j < cnt; j++)
-			put_unaligned_le32(ftl->bi[first + j].ec,
+			put_unaligned_le32((ftl->bi[first + j].ec & ~FTL_EC_BAD) |
+					   (ftl->bi[first + j].state == FTL_BS_BAD ?
+					    FTL_EC_BAD : 0),
 					   pg + FTL_HDR_SIZE + 4 * j);
 		ftl_hdr_seal(ftl, pg);
 		ret = meta_page_write(ftl, pg, &newp[i]);
@@ -434,8 +453,9 @@ static int size_volume(struct ftl *ftl, u32 good, u32 *user)
 			       2 * FTL_MAX_TREE_DEPTH + FTL_MAX_EC_PAGES + 8;
 		ftl->reserve = DIV_ROUND_UP(commit_pages, g->ppb) + 4;
 		nodes = DIV_ROUND_UP(leaves + leaves / 4 + 4, g->ppb) * 2 + 1;
-		/* + open blocks + spares for blocks that go bad in service */
-		overhead = ftl->reserve + nodes + ftl->par.log_max_blocks + 2 + 3 +
+		/* + open blocks (log cur/next; user, GC, WL and node streams) +
+		 * spares for blocks that go bad in service */
+		overhead = ftl->reserve + nodes + ftl->par.log_max_blocks + 2 + 4 +
 			   good / 50 + 2;
 		data_blocks = good > overhead ? good - overhead : 0;
 		if (want)
@@ -499,6 +519,8 @@ struct ftl *ftl_create(const struct ftl_geo *geo, const struct ftl_nand_ops *ops
 					FTL_MAX_LOG_BLOCKS - 2);
 	if (ftl->par.op_percent > 50)
 		ftl->par.op_percent = 50;
+	if (!ftl->par.wl_spread)
+		ftl->par.wl_spread = FTL_WL_SPREAD_DEFAULT;
 	mutex_init(&ftl->lock);
 
 	ftl->node_cap = (geo->page_size - FTL_HDR_SIZE) / FTL_NODE_ENT_SIZE;
@@ -652,6 +674,64 @@ int ftl_peek_sec_size(const struct ftl_nand_ops *ops, void *ctx, u32 page_size,
 
 /* ---- format ------------------------------------------------------------------- */
 
+/*
+ * Never format over UBI: a block whose page 0 holds a UBI erase-counter
+ * header means this is somebody's UBI device (on the iPad: the root), not a
+ * raw region. The region has to be erased explicitly first.
+ */
+static int check_not_ubi(struct ftl *ftl)
+{
+	u32 b;
+
+	for (b = 0; b < ftl->geo.nblocks; b++) {
+		if (ftl->bi[b].state == FTL_BS_BAD)
+			continue;
+		if (ftl_nand_read(ftl, b * ftl->geo.ppb, 0, ftl->pg_a,
+				  ftl->geo.page_size) < 0)
+			continue;	/* torn or unreadable: not a UBI header */
+		if (get_unaligned_le32(ftl->pg_a) == FTL_UBI_EC_MAGIC) {
+			pr_err("block %u holds a UBI header: refusing to format over UBI (erase the region first)\n",
+			       b);
+			return -EEXIST;
+		}
+	}
+	return 0;
+}
+
+/*
+ * After the format commit: erase every free block and put a marker page in
+ * its page 0. The allocator erases before every use anyway; what this buys is
+ * that no block of the volume reads blank. On the iPad that makes a kernel
+ * without the raw split (whose UBI guard samples page 0 across the whole
+ * area) refuse to write, instead of UBI taking blank blocks of this volume.
+ * A cut in here leaves a valid volume with some blocks unmarked.
+ */
+static int mark_free_blocks(struct ftl *ftl)
+{
+	u32 b;
+	int ret;
+
+	for (b = 0; b < ftl->geo.nblocks; b++) {
+		u8 *pg = ftl->pg_a;
+
+		if (ftl->bi[b].state != FTL_BS_FREE)
+			continue;
+		ret = ftl_nand_erase(ftl, b);
+		if (!ret) {
+			memset(pg, 0xff, ftl->geo.page_size);
+			ftl_hdr_init(ftl, pg, FTL_MAGIC_FREE, ftl->sb_seq, b, 0, 0);
+			ftl_hdr_seal(ftl, pg);
+			ret = ftl_nand_prog(ftl, b * ftl->geo.ppb, pg);
+		}
+		if (ret) {
+			pr_err("marking free block %u failed (%d)\n", b, ret);
+			return ret;
+		}
+		ftl->stats.prog_mark++;
+	}
+	return 0;
+}
+
 int ftl_format(struct ftl *ftl)
 {
 	u32 good, b;
@@ -660,6 +740,9 @@ int ftl_format(struct ftl *ftl)
 	lockdep_assert_held(&ftl->lock);
 	reset_ram_state(ftl);
 	ret = scan_blocks(ftl, &good);
+	if (ret)
+		return ret;
+	ret = check_not_ubi(ftl);
 	if (ret)
 		return ret;
 	ret = size_volume(ftl, good, &ftl->user_sectors);
@@ -688,6 +771,11 @@ int ftl_format(struct ftl *ftl)
 	ret = ftl_commit(ftl);
 	if (ret)
 		return ret;
+	if (ftl->par.mark_free) {
+		ret = mark_free_blocks(ftl);
+		if (ret)
+			return ret;
+	}
 	ftl->mounted = true;
 	pr_info("formatted: %u sectors of %u bytes, vol %08x, reserve %u blocks\n",
 		ftl->user_sectors, ftl->geo.sec_size, ftl->vol_id, ftl->reserve);
@@ -756,9 +844,17 @@ static int load_ec_pages(struct ftl *ftl)
 		}
 		first = get_unaligned_le32(pg + FTL_H_W0);
 		cnt = get_unaligned_le32(pg + FTL_H_W1);
-		for (j = 0; j < cnt && first + j < ftl->geo.nblocks; j++)
-			ftl->bi[first + j].ec = max(ftl->bi[first + j].ec,
-						    get_unaligned_le32(pg + FTL_HDR_SIZE + 4 * j));
+		for (j = 0; j < cnt && first + j < ftl->geo.nblocks; j++) {
+			struct ftl_blkinfo *bi = &ftl->bi[first + j];
+			u32 v = get_unaligned_le32(pg + FTL_HDR_SIZE + 4 * j);
+
+			bi->ec = max(bi->ec, v & ~FTL_EC_BAD);
+			/* marked bad by this FTL earlier (only ever a free block) */
+			if ((v & FTL_EC_BAD) && bi->state == FTL_BS_FREE) {
+				bi->state = FTL_BS_BAD;
+				ftl->stats.bad_kept++;
+			}
+		}
 	}
 	return 0;
 }
@@ -806,6 +902,11 @@ int ftl_mount(struct ftl *ftl)
 	if (ret)
 		return ret;
 
+	if (get_unaligned_le32(p + FTL_H_W0) == 1) {
+		pr_err("format v1 volume (one leaf entry per sector): this build reads v%u (extents) only, reformat\n",
+		       FTL_FORMAT_VERSION);
+		return -EINVAL;
+	}
 	if (get_unaligned_le32(p + FTL_H_W0) != FTL_FORMAT_VERSION ||
 	    get_unaligned_le32(p + FTL_SB_PAGE_SIZE) != g->page_size ||
 	    get_unaligned_le32(p + FTL_SB_PPB) != g->ppb ||
@@ -840,8 +941,8 @@ int ftl_mount(struct ftl *ftl)
 		pr_err("superblock fields out of range\n");
 		return -EUCLEAN;
 	}
-	if (ftl->node_cap != (g->page_size - FTL_HDR_SIZE) / FTL_NODE_ENT_SIZE &&
-	    2 * ftl->node_cap + ftl->md.max + 8 > ftl->wcap) {
+	if (ftl_wcap_leaf(ftl->node_cap, ftl->md.max) > ftl->wcap0 ||
+	    ftl_wcap_inner(ftl->node_cap, ftl->md.max) > ftl->wcap) {
 		pr_err("node_cap %u does not fit this build's buffers\n", ftl->node_cap);
 		return -EINVAL;
 	}
@@ -1027,7 +1128,7 @@ static int p2l_by_walk(struct ftl *ftl, u32 victim)
 	return 0;
 }
 
-static int gc_data_block(struct ftl *ftl, u32 victim)
+static int gc_data_block(struct ftl *ftl, u32 victim, int sid)
 {
 	const struct ftl_geo *g = &ftl->geo;
 	u32 pg, s;
@@ -1069,15 +1170,15 @@ static int gc_data_block(struct ftl *ftl, u32 victim)
 				}
 				have_page = true;
 			}
-			ret = ftl_stream_add(ftl, FTL_ST_GC, lba,
+			ret = ftl_stream_add(ftl, sid, lba,
 					     ftl->pg_b + s * g->sec_size, ppa);
 			if (ret)
 				return ret;
 			ftl->stats.gc_moved++;
 		}
 	}
-	if (ftl->st[FTL_ST_GC].nslots) {
-		ret = ftl_stream_program(ftl, FTL_ST_GC);
+	if (ftl->st[sid].nslots) {
+		ret = ftl_stream_program(ftl, sid);
 		if (ret)
 			return ret;
 	}
@@ -1140,7 +1241,8 @@ static int gc_node_block(struct ftl *ftl, u32 victim)
 	return 0;
 }
 
-int ftl_gc_block(struct ftl *ftl, u32 victim)
+/* Relocate everything live in @victim (data goes to stream @sid), then free it. */
+static int gc_block(struct ftl *ftl, u32 victim, int sid)
 {
 	int ret;
 
@@ -1160,12 +1262,17 @@ int ftl_gc_block(struct ftl *ftl, u32 victim)
 		return 0;
 	}
 	if (ftl->bi[victim].kind == FTL_BK_DATA)
-		ret = gc_data_block(ftl, victim);
+		ret = gc_data_block(ftl, victim, sid);
 	else
 		ret = gc_node_block(ftl, victim);
 	if (ret && ret != -EROFS && !ftl->ro)
 		pr_warn("GC of block %u failed (%d)\n", victim, ret);
 	return ret;
+}
+
+int ftl_gc_block(struct ftl *ftl, u32 victim)
+{
+	return gc_block(ftl, victim, FTL_ST_GC);
 }
 
 int ftl_gc_one(struct ftl *ftl)
@@ -1182,12 +1289,16 @@ int ftl_gc_one(struct ftl *ftl)
 /*
  * Static wear levelling: allocation already prefers the least-worn free
  * block, but cold data pins its blocks. When the spread between the most
- * worn block and the least worn closed data block exceeds @spread, move that
- * cold block so its erase budget is used too.
+ * worn usable block and the least worn closed block (data or tree nodes)
+ * exceeds @spread, relocate that block: its data goes to the wear-levelling
+ * stream, which writes into the most worn free block, and the freed block
+ * rejoins the pool. One block per call, and only with free blocks to spare
+ * beyond what GC and commits keep back.
  */
 int ftl_wear_level(struct ftl *ftl, u32 spread)
 {
-	u32 b, cold = FTL_BLK_NONE, max_ec = 0;
+	u32 b, cold = FTL_BLK_NONE, max_ec = 0, rounds;
+	int ret;
 
 	for (b = 0; b < ftl->geo.nblocks; b++) {
 		const struct ftl_blkinfo *bi = &ftl->bi[b];
@@ -1195,14 +1306,27 @@ int ftl_wear_level(struct ftl *ftl, u32 spread)
 		if (bi->state == FTL_BS_BAD || bi->state == FTL_BS_ANCHOR)
 			continue;
 		max_ec = max(max_ec, bi->ec);
-		if (bi->state == FTL_BS_CLOSED && bi->kind == FTL_BK_DATA &&
+		if (bi->state == FTL_BS_CLOSED && bi->kind != FTL_BK_NONE &&
 		    !(bi->flags & FTL_BF_NOGC) &&
 		    (cold == FTL_BLK_NONE || bi->ec < ftl->bi[cold].ec))
 			cold = b;
 	}
 	if (cold == FTL_BLK_NONE || max_ec - ftl->bi[cold].ec <= spread)
 		return 0;
-	return ftl_gc_block(ftl, cold);
+	/* room for the move without touching what GC and commits keep back */
+	for (rounds = 0; ftl->nfree <= ftl->reserve + 2; rounds++) {
+		if (rounds == 4)
+			return 0;
+		ret = ftl_gc_one(ftl);
+		if (ret)
+			return ret == -ENOSPC ? 0 : ret;
+		if (ftl->bi[cold].state != FTL_BS_CLOSED)
+			return 0;	/* GC took the cold block itself */
+	}
+	ret = gc_block(ftl, cold, FTL_ST_WL);
+	if (!ret)
+		ftl->stats.wl_moves++;
+	return ret;
 }
 
 /* Keep more than the reserve free before user data takes a new block. */

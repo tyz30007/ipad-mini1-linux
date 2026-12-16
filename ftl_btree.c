@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copy-on-write B+tree of (lba -> ppa), one NAND page per node.
+ * Copy-on-write B+tree of (lba -> ppa) extents, one NAND page per node.
  *
  * Node page: 32-byte header (w0 = level | nkeys << 16), then nkeys x
- * (le32 key, le32 val). Leaves (level 0) map lba -> data ppa; internal nodes
- * map the lowest key a child covers -> child node ppa. Child i of a node
- * covers [key[i], key[i+1]); child 0 covers from the node's own low bound.
+ * (le32 key, le32 val, le32 len). Leaves (level 0) hold extents: lbas
+ * [key, key + len) map to data ppas [val, val + len), runs never overlap and
+ * never leave one data block, and adjacent runs that continue each other are
+ * always merged when a leaf is rewritten. Sequential data therefore costs one
+ * entry per run instead of one per sector. Internal nodes map the lowest key
+ * a child covers -> child node ppa (len 0). Child i of a node covers
+ * [key[i], key[i+1]); child 0 covers from the node's own low bound.
  *
  * Nothing here recurses. Lookups walk down a loop, the mount/GC walk and the
  * checker use an explicit per-level stack, and the batched flush keeps one
@@ -42,6 +46,11 @@ static inline u32 node_key(const u8 *pg, u32 i)
 static inline u32 node_val(const u8 *pg, u32 i)
 {
 	return get_unaligned_le32(pg + FTL_HDR_SIZE + i * FTL_NODE_ENT_SIZE + 4);
+}
+
+static inline u32 node_len(const u8 *pg, u32 i)
+{
+	return get_unaligned_le32(pg + FTL_HDR_SIZE + i * FTL_NODE_ENT_SIZE + 8);
 }
 
 /* index of the entry covering key in an internal node: last key <= key, or 0 */
@@ -179,21 +188,19 @@ int ftl_btree_lookup(struct ftl *ftl, u32 lba, u32 *ppa)
 			node = node_val(pg, page_child_idx(pg, n, lba));
 			continue;
 		}
+		/* the last run starting at or below lba, if it reaches lba */
 		lo = 0;
 		hi = n;
 		while (lo < hi) {
 			u32 mid = lo + (hi - lo) / 2;
-			u32 k = node_key(pg, mid);
 
-			if (k == lba) {
-				*ppa = node_val(pg, mid);
-				return 0;
-			}
-			if (k < lba)
+			if (node_key(pg, mid) <= lba)
 				lo = mid + 1;
 			else
 				hi = mid;
 		}
+		if (lo && lba - node_key(pg, lo - 1) < node_len(pg, lo - 1))
+			*ppa = node_val(pg, lo - 1) + (lba - node_key(pg, lo - 1));
 		return 0;
 	}
 }
@@ -217,6 +224,7 @@ static int node_write(struct ftl *ftl, u32 level, const struct ftl_kv *kv,
 
 		put_unaligned_le32(kv[i].key, e);
 		put_unaligned_le32(kv[i].val, e + 4);
+		put_unaligned_le32(level ? 0 : kv[i].len, e + 8);
 	}
 	ftl_hdr_seal(ftl, pg);
 	for (tries = 0; tries < 4; tries++) {
@@ -269,6 +277,7 @@ static int ws_emit(struct ftl *ftl, u32 l, struct ftl_ws *w, u32 k,
 		if (ret)
 			return ret;
 		out[j].key = w->kv[s].key;
+		out[j].len = 0;
 		s += cnt;
 	}
 	return 0;
@@ -291,6 +300,7 @@ static int ws_load(struct ftl *ftl, u32 l, u32 ppa, u64 low, u64 high,
 	for (i = 0; i < n; i++) {
 		w->kv[i].key = node_key(pg, i);
 		w->kv[i].val = node_val(pg, i);
+		w->kv[i].len = node_len(pg, i);
 	}
 	w->n = n;
 	w->open = true;
@@ -315,52 +325,98 @@ static void ws_new(struct ftl_ws *w, u64 low, u64 high, u32 pidx, u32 pcount)
 	w->src = FTL_PPA_NONE;
 }
 
-/* Merge one sorted run of deltas into the open leaf in a single pass. */
-static void leaf_merge(struct ftl *ftl, struct ftl_ws *w,
-		       const struct ftl_delta *d, u32 m)
+/*
+ * Append the run [key, key + len) -> [val, val + len) to a merge output,
+ * extending the last run when this one continues it in the same data block.
+ */
+static bool ext_emit(const struct ftl *ftl, struct ftl_kv *out, u32 *no,
+		     u32 key, u32 val, u32 len)
 {
-	struct ftl_kv *a = w->kv, *out = ftl->merge_kv;
-	u32 ia = 0, ib = 0, no = 0, n = w->n;
-	bool dirty = false;
+	if (*no) {
+		struct ftl_kv *t = &out[*no - 1];
 
-	while (ia < n || ib < m) {
-		u32 key;
+		if ((u64)t->key + t->len == key && (u64)t->val + t->len == val &&
+		    ftl_ppa_blk(ftl, t->val) == ftl_ppa_blk(ftl, val)) {
+			t->len += len;
+			return true;
+		}
+	}
+	if (*no >= ftl->wcap0)
+		return false;
+	out[*no].key = key;
+	out[*no].val = val;
+	out[*no].len = len;
+	(*no)++;
+	return true;
+}
+
+/*
+ * Merge one sorted run of point deltas into the open leaf's extents in a
+ * single pass: a delta inside a run splits it (head, the delta, tail), and
+ * every piece goes through ext_emit(), so runs that now continue each other
+ * join up again.
+ */
+static int leaf_merge(struct ftl *ftl, struct ftl_ws *w,
+		      const struct ftl_delta *d, u32 m)
+{
+	struct ftl_kv *a = w->kv, *out = ftl->merge_kv, cur = { 0, 0, 0 };
+	u32 ia = 0, ib = 0, no = 0, n = w->n;
+	bool dirty = false, have = false, ok = true;
+
+	while (ok && (have || ia < n || ib < m)) {
+		u64 dk = ib < m ? d[ib].lba : FTL_KEY_END;
 		bool hit;
 
-		if (ib == m || (ia < n && a[ia].key < d[ib].lba)) {
-			out[no++] = a[ia++];
+		if (!have && ia < n) {
+			cur = a[ia++];
+			have = true;
+		}
+		if (have && dk >= (u64)cur.key + cur.len) {
+			ok = ext_emit(ftl, out, &no, cur.key, cur.val, cur.len);
+			have = false;
 			continue;
 		}
-		key = d[ib].lba;
-		hit = ia < n && a[ia].key == key;
+		/* here ib < m: a delta before the end of cur, or no runs left */
+		hit = have && dk >= cur.key;
+		if (hit && dk > cur.key) {
+			u32 head = (u32)dk - cur.key;
+
+			ok = ext_emit(ftl, out, &no, cur.key, cur.val, head);
+			cur.key += head;
+			cur.val += head;
+			cur.len -= head;
+		}
 		switch (d[ib].type) {
 		case FTL_D_PUT:
-			if (!hit || a[ia].val != d[ib].ppa)
+			if (!hit || cur.val != d[ib].ppa)
 				dirty = true;
-			out[no].key = key;
-			out[no].val = d[ib].ppa;
-			no++;
-			if (hit)
-				ia++;
+			ok = ok && ext_emit(ftl, out, &no, d[ib].lba, d[ib].ppa, 1);
 			break;
 		case FTL_D_TRIM:
-			if (hit) {
+			if (hit)
 				dirty = true;
-				ia++;
-			}
 			break;
 		default:	/* FTL_D_TOUCH */
 			dirty = true;
 			if (hit)
-				out[no++] = a[ia++];
+				ok = ok && ext_emit(ftl, out, &no, cur.key, cur.val, 1);
 			break;
+		}
+		if (hit) {
+			cur.key++;
+			cur.val++;
+			if (!--cur.len)
+				have = false;
 		}
 		ib++;
 	}
+	if (!ok)
+		return -EOVERFLOW;
 	ftl->merge_kv = w->kv;
 	w->kv = out;
 	w->n = no;
 	w->dirty |= dirty;
+	return 0;
 }
 
 /*
@@ -389,10 +445,17 @@ static int ws_close(struct ftl *ftl, u32 l, bool *extended)
 		sn = node_nkeys(pg);
 		if (w->n + sn <= fill_target(ftl)) {
 			for (i = 0; i < sn; i++) {
-				w->kv[w->n + i].key = node_key(pg, i);
-				w->kv[w->n + i].val = node_val(pg, i);
+				if (l == 0) {
+					/* the boundary runs may continue each other */
+					ext_emit(ftl, w->kv, &w->n, node_key(pg, i),
+						 node_val(pg, i), node_len(pg, i));
+					continue;
+				}
+				w->kv[w->n].key = node_key(pg, i);
+				w->kv[w->n].val = node_val(pg, i);
+				w->kv[w->n].len = 0;
+				w->n++;
 			}
-			w->n += sn;
 			ftl_valid_dec(ftl, sib);	/* rewritten with w */
 			w->pcount++;
 			sib_idx++;
@@ -544,7 +607,9 @@ int ftl_btree_flush(struct ftl *ftl, const struct ftl_delta *d, u32 m, u64 seq)
 		}
 		for (j = i; j < m && d[j].lba < ftl->ws[0].high; j++)
 			;
-		leaf_merge(ftl, &ftl->ws[0], d + i, j - i);
+		ret = leaf_merge(ftl, &ftl->ws[0], d + i, j - i);
+		if (ret)
+			return ret;
 		i = j;
 	}
 
@@ -562,7 +627,8 @@ int ftl_btree_flush(struct ftl *ftl, const struct ftl_delta *d, u32 m, u64 seq)
 
 /*
  * Visit every node (fn(level, node_ppa, FTL_LBA_NONE, FTL_PPA_NONE)) and
- * every leaf entry (fn(0, node_ppa, lba, ppa)) with an explicit stack.
+ * every mapped sector (fn(0, node_ppa, lba, ppa), extents expanded) with an
+ * explicit stack.
  */
 int ftl_btree_walk(struct ftl *ftl, ftl_walk_fn fn, void *arg)
 {
@@ -582,10 +648,14 @@ int ftl_btree_walk(struct ftl *ftl, ftl_walk_fn fn, void *arg)
 			const u8 *pg = ftl->walk_pg[0];
 
 			for (i = 0; i < node_nkeys(pg); i++) {
-				ret = fn(ftl, arg, 0, node[0], node_key(pg, i),
-					 node_val(pg, i));
-				if (ret)
-					return ret;
+				u32 k = node_key(pg, i), v = node_val(pg, i);
+				u32 len = node_len(pg, i), j;
+
+				for (j = 0; j < len; j++) {
+					ret = fn(ftl, arg, 0, node[0], k + j, v + j);
+					if (ret)
+						return ret;
+				}
 			}
 			if (++l > top)
 				return 0;
@@ -652,7 +722,10 @@ int ftl_btree_node_live(struct ftl *ftl, u32 ppa, u32 level, u32 key,
 /*
  * Full structural check: every node readable with a valid CRC and the
  * expected level, no empty nodes, keys strictly increasing and inside the
- * range the parent gives the node, leaf values inside data blocks.
+ * range the parent gives the node; leaf runs non-empty, not overlapping,
+ * inside the node's range and inside the data pages of one data block,
+ * adjacent runs that continue each other merged. *nr_keys counts mapped
+ * sectors.
  */
 int ftl_btree_check(struct ftl *ftl, u32 *nr_keys)
 {
@@ -708,36 +781,54 @@ load:
 		}
 		for (i = 0; i < n; i++) {
 			u64 k = node_key(pg, i);
+			u64 len = node_len(pg, i);
+			u64 prev_end = i ? (u64)node_key(pg, i - 1) +
+					   (l ? 1 : node_len(pg, i - 1)) : 0;
 
-			if (k < low[l] || k >= high[l] ||
-			    (i && k <= node_key(pg, i - 1))) {
-				pr_err("check: key %llu out of order/range in %#x\n",
-				       (unsigned long long)k, node[l]);
+			if (k < low[l] || k >= high[l] || (i && k < prev_end) ||
+			    (l ? len != 0 : (!len || k + len > high[l]))) {
+				pr_err("check: key %llu len %llu out of order/range in %#x\n",
+				       (unsigned long long)k, (unsigned long long)len,
+				       node[l]);
 				return -EUCLEAN;
 			}
 			if (l == 0) {
-				u32 v = node_val(pg, i);
-				struct ftl_delta *e = ftl_md_find(&ftl->md, (u32)k);
+				u32 v = node_val(pg, i), vend = v + (u32)len - 1;
+				u32 b = ftl_ppa_blk(ftl, v), j, over = 0;
 
+				if (i && k == prev_end &&
+				    (u64)node_val(pg, i - 1) + node_len(pg, i - 1) == v &&
+				    ftl_ppa_blk(ftl, node_val(pg, i - 1)) == b) {
+					pr_err("check: unmerged runs at lba %llu in %#x\n",
+					       (unsigned long long)k, node[l]);
+					return -EUCLEAN;
+				}
 				/*
 				 * A tree entry overridden by memdelta may point at a
 				 * block GC has already emptied and released: the
 				 * durable log supersedes it until the next commit.
+				 * Only a run overridden in full can be such a run.
 				 */
-				if (e && e->type != FTL_D_TOUCH) {
-					(*nr_keys)++;
-					continue;
+				for (j = 0; j < len; j++) {
+					struct ftl_delta *e = ftl_md_find(&ftl->md, (u32)k + j);
+
+					if (e && e->type != FTL_D_TOUCH)
+						over++;
 				}
-				if (ftl_ppa_blk(ftl, v) >= ftl->geo.nblocks ||
-				    ftl->bi[ftl_ppa_blk(ftl, v)].kind != FTL_BK_DATA) {
-					pr_err("check: lba %llu -> bad ppa %#x (blk %u state %u kind %u valid %u)\n",
-					       (unsigned long long)k, v, ftl_ppa_blk(ftl, v),
-					       ftl->bi[ftl_ppa_blk(ftl, v)].state,
-					       ftl->bi[ftl_ppa_blk(ftl, v)].kind,
-					       ftl->bi[ftl_ppa_blk(ftl, v)].valid);
+				*nr_keys += len;
+				if (over == len)
+					continue;
+				if (vend < v || b >= ftl->geo.nblocks ||
+				    ftl_ppa_blk(ftl, vend) != b ||
+				    ftl_ppa_page(ftl, vend) % ftl->geo.ppb >= ftl->geo.ppb - 1 ||
+				    ftl->bi[b].kind != FTL_BK_DATA) {
+					pr_err("check: lba %llu+%llu -> bad ppa %#x (blk %u state %u kind %u valid %u)\n",
+					       (unsigned long long)k, (unsigned long long)len,
+					       v, b, b < ftl->geo.nblocks ? ftl->bi[b].state : 0,
+					       b < ftl->geo.nblocks ? ftl->bi[b].kind : 0,
+					       b < ftl->geo.nblocks ? ftl->bi[b].valid : 0);
 					return -EUCLEAN;
 				}
-				(*nr_keys)++;
 			}
 		}
 		idx[l] = 0;
@@ -750,13 +841,15 @@ int ftl_btree_init(struct ftl *ftl)
 {
 	u32 i;
 
-	ftl->wcap = 2 * ftl->node_cap + ftl->md.max + 8;
+	ftl->wcap = ftl_wcap_inner(ftl->node_cap, ftl->md.max);
+	ftl->wcap0 = ftl_wcap_leaf(ftl->node_cap, ftl->md.max);
 	for (i = 0; i <= FTL_MAX_TREE_DEPTH; i++) {
-		ftl->ws[i].kv = ftl_vzalloc(sizeof(struct ftl_kv) * ftl->wcap);
+		ftl->ws[i].kv = ftl_vzalloc(sizeof(struct ftl_kv) *
+					    (i ? ftl->wcap : ftl->wcap0));
 		if (!ftl->ws[i].kv)
 			return -ENOMEM;
 	}
-	ftl->merge_kv = ftl_vzalloc(sizeof(struct ftl_kv) * ftl->wcap);
+	ftl->merge_kv = ftl_vzalloc(sizeof(struct ftl_kv) * ftl->wcap0);
 	if (!ftl->merge_kv)
 		return -ENOMEM;
 	for (i = 0; i < FTL_MAX_TREE_DEPTH; i++) {

@@ -30,7 +30,7 @@
 
 #include "ftl_compat.h"
 
-#define FTL_FORMAT_VERSION	1
+#define FTL_FORMAT_VERSION	2	/* 2: extent leaves (12-byte node entries) */
 #define FTL_PPA_NONE		0xffffffffU
 #define FTL_LBA_NONE		0xffffffffU
 #define FTL_BLK_NONE		0xffffffffU
@@ -42,7 +42,7 @@
 #define FTL_MAX_LOG_BLOCKS	64
 #define FTL_HDR_SIZE		32
 #define FTL_LOG_ENT_SIZE	16
-#define FTL_NODE_ENT_SIZE	8
+#define FTL_NODE_ENT_SIZE	12
 
 /* ---- on-flash page header (32 bytes, little endian) ----------------------
  *  0 magic   4 crc32 (page with this field zeroed)   8 vol_id   12 w0
@@ -53,6 +53,13 @@
 #define FTL_MAGIC_NODE		0x444e4643U	/* "CFND" */
 #define FTL_MAGIC_EC		0x43454643U	/* "CFEC" */
 #define FTL_MAGIC_SUM		0x4d534643U	/* "CFSM" */
+#define FTL_MAGIC_FREE		0x52464643U	/* "CFFR": page 0 of a free block */
+
+/* An erase-count table entry with this bit set: the block is bad (kept here
+ * because some MTD drivers forget markbad at the next attach). */
+#define FTL_EC_BAD		0x80000000U
+/* A block whose page 0 starts with this belongs to UBI: never format over it. */
+#define FTL_UBI_EC_MAGIC	0x23494255U	/* "UBI#" */
 
 enum {
 	FTL_H_MAGIC = 0,
@@ -68,7 +75,10 @@ enum {
  * Per type:
  *  SUPER seq=sb_seq w0=format version; payload below
  *  LOG   seq=log_seq w0=prev_log_ppa w1=entry_count w2=next_log_blk
- *  NODE  seq=sb_seq of the commit that wrote it, w0 = level | nkeys << 16
+ *  NODE  seq=sb_seq of the commit that wrote it, w0 = level | nkeys << 16;
+ *        payload nkeys x (le32 key, le32 val, le32 len): leaves map the run
+ *        [key, key + len) to [val, val + len) (len >= 1, one data block),
+ *        internal entries have len 0
  *  EC    seq=sb_seq w0=first block w1=count; payload le32 erase counts
  *  SUM   seq=sb_seq at block open w0=blk w1=nslots w2=stream; payload le32 lba
  */
@@ -133,6 +143,12 @@ struct ftl_params {
 	u32 log_max_blocks;	/* commit when the log spans this many blocks */
 	u32 op_percent;		/* over-provisioning on top of metadata reserve */
 	u32 user_sectors;	/* exported size override for tests (0 = auto) */
+	u32 wl_spread;		/* static wear levelling: move the coldest block
+				 * once the erase-count spread exceeds this
+				 * (0 = default) */
+	bool mark_free;		/* format: erase every free block and program a
+				 * marker into its page 0, so no free block of
+				 * the volume reads blank (see ftl_format) */
 };
 
 /* ---- RAM structures ------------------------------------------------------ */
@@ -168,7 +184,12 @@ struct ftl_wslot {
 	u32 old_ppa;		/* GC stream: mapping that must still hold */
 };
 
-enum { FTL_ST_USER = 0, FTL_ST_GC = 1, FTL_NR_STREAMS = 2 };
+enum { FTL_ST_USER = 0, FTL_ST_GC = 1, FTL_ST_WL = 2, FTL_NR_STREAMS = 3 };
+
+/* default erase-count spread before static wear levelling moves cold data */
+#define FTL_WL_SPREAD_DEFAULT	64
+/* the busy (non-idle) background worker checks the spread every this many erases */
+#define FTL_WL_INTERVAL		16
 
 struct ftl_stream {
 	u32 blk;		/* open data block or FTL_BLK_NONE */
@@ -205,7 +226,23 @@ struct ftl_blkinfo {
 struct ftl_kv {
 	u32 key;
 	u32 val;
+	u32 len;	/* leaves: run length (extent); internal nodes: 0 */
 };
+
+/*
+ * Working-node capacities, in entries. A leaf merge can turn each delta into
+ * up to two more extents (it splits a run in three), so the leaf level and
+ * the merge buffer need twice the memdelta on top of two nodes' worth.
+ */
+static inline u32 ftl_wcap_leaf(u32 node_cap, u32 md_max)
+{
+	return 2 * node_cap + 2 * md_max + 8;
+}
+
+static inline u32 ftl_wcap_inner(u32 node_cap, u32 md_max)
+{
+	return 2 * node_cap + md_max + 8;
+}
 
 /* One level of the batched sweep: an opened node rewritten in RAM. */
 struct ftl_ws {
@@ -230,6 +267,8 @@ struct ftl_stats {
 	u64 reads, erases, commits, gc_data_blocks, gc_node_blocks, gc_moved;
 	u64 replayed, log_barriers, scrub_marks, prog_fail, erase_fail;
 	u64 nc_hit, nc_miss, walk_p2l;
+	u64 prog_mark, bad_kept;	/* free-block markers; bad blocks from the EC table */
+	u64 wl_moves;			/* blocks relocated by static wear levelling */
 };
 
 struct ftl {
@@ -270,13 +309,15 @@ struct ftl {
 	struct ftl_blkinfo *bi;
 	u32 nfree;
 	u32 reserve;		/* free blocks kept back for GC and commits */
+	u32 wl_erases;		/* erases since the last wear-levelling check */
 	u32 ec_ppa[FTL_MAX_EC_PAGES];
 	u32 nr_ec_pages;
 
 	/* sweep */
 	struct ftl_ws ws[FTL_MAX_TREE_DEPTH + 1];
 	struct ftl_kv *merge_kv;
-	u32 wcap;
+	u32 wcap;		/* entries in ws[1..].kv */
+	u32 wcap0;		/* entries in ws[0].kv and merge_kv */
 
 	/* buffers (all DMA buffers, one page each) */
 	u8 *pg_a;		/* node writes, superblock, EC, summaries */
@@ -330,6 +371,8 @@ int ftl_nand_erase(struct ftl *ftl, u32 blk);
 /* ---- blocks (ftl_meta.c) ------------------------------------------------- */
 int ftl_blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
 		  u32 *out);
+int ftl_blk_alloc_worn(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
+		       u32 *out);
 void ftl_blk_release(struct ftl *ftl, u32 blk);
 void ftl_valid_inc(struct ftl *ftl, u32 ppa);
 void ftl_valid_dec(struct ftl *ftl, u32 ppa);
