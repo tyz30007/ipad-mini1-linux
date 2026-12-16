@@ -467,9 +467,15 @@ The harness now also stops the round at the first missing file, at the mount
 and cowftl loaded, so a recurrence can be inspected before anything else is
 written.
 
-Not yet reproduced together: the exact round-6 gap (a big replay at the
-verify after a backup-loader boot, then ~1 h idle, then the volume's first
-`-o discard` mount). Until the cause is found or the instrumented rounds
+Not yet reproduced together: the exact round-6 gap. The description first
+given here (big replay at the verify after a backup-loader boot, ~1 h idle,
+then the volume's first `-o discard` mount) missed one step, found on
+2026-12-16 from the round logs' `READY` uptime and the PC's USB journal:
+verify-5 ran on a boot that started at 12:11, the iPad was **reset at 12:18**,
+and round 6 ran 71 min into the next boot (cable in, no suspend). Round 6 is
+the only v1 round whose volume was first attached on a fresh boot after a
+verify on an earlier one; rounds 15-16 kept one boot throughout. Round 33
+(below) covers that. Until the cause is found or the instrumented rounds
 catch it, treat round 6 as a real failure.
 
 **Format v2 (extents, wear levelling under load), kernel #49, 2026-12-16.**
@@ -497,9 +503,25 @@ dumped as the cut left it (`raw-after-cut-N.img`), and again after the verify.
 | 28 | discard, 2 | 25 min | 55, then converged | 25,212 / 25,200 | 13,917, 1.00 s | 660/660 intact, e2fsck clean |
 | 29 | plain, 2 | 19 min | 117, moving | 17,516 / 17,600 | 9,013, 0.92 s | 580/580 intact, e2fsck clean |
 | 30 | discard, 2 | clean stop (writer killed) at 4 min | 14 | 3,596 / 3,600 | 0, 0.07 s | 576/576 intact, e2fsck clean |
+| 31 | plain, 64 (module 14e41d8) | clean stop at 35 s, fresh ext4 | 0 | 672 / 0 | 0, 0.08 s | 672/672 intact, e2fsck clean |
+| 32 | plain, 64: round 5's role | 8.9 min, GC-heavy from 66% (44 batches) | 0 | 8,732 / 8,800 | 11,819, 1.02 s (backup-loader boot, boot slot read first, no raw dump) | 606/606 intact, e2fsck clean |
+| 33 | discard, 64: **round 6's role**, the fresh ext4's first discard mount | 105 s | 0 | 1,792 / 1,800 | 4,444, 0.31 s | 602/602 intact, e2fsck clean |
 
-v2: **12 real cuts, 12 clean**, plus two clean stops; 0 synced files lost
-(155,152 files synced over the series). Every round started with `IMG SAME`
+Rounds 31-33 retest round 6 with the module from commit 14e41d8 (same v2
+format). The gap between verify-32 and round 33 had: an 83-min idle on the
+verify's boot, which `p105-standby` spent in s2idle (it suspends an unplugged
+iPad when the screen idles; v1's idle hours were never suspended: their
+`KMSG` timestamps equal the `READY` uptime), a hard reset when the owner's
+DFU combo woke and then reset it, and 37 min idle with the cable in on the
+fresh slot boot. Round 33's start was the volume's first attach on that boot:
+`IMG SAME` against verify-32, 610 files and 59% as verify-32 left them, and the
+first deletion began with the oldest file `p32_8127` (round 6: 55% -> 67% and
+600 files late). Not reproduced. Still not the same as round 6: there the
+fresh boot came via the backup loader and idled 71 min before the attach.
+Erase counts after round 33: closed blocks 143..151 (spread 8).
+
+v2: **14 real cuts, 14 clean**, plus three clean stops; 0 synced files lost
+(166,348 files synced over the series). Every round started with `IMG SAME`
 against the previous verify. After the verifies with more files on disk than
 synced (rounds 20, 21, 22, 23, 28, 30), a read-only listing (`ro,noload`,
 checked by the next round's `IMG SAME`) found only the 4 files written after
@@ -517,7 +539,7 @@ a power-loss-safety claim.
 
 Found in this series, fixed afterwards in the simulator (TDD, see the tests
 `wear_range`, `wear_idle_stream`, `ec_after_crash`, `ec_anchor`,
-`ec_crash_long`), not yet on the iPad:
+`ec_crash_long`), on the iPad from round 31 (module 14e41d8):
 - the debugfs `ec min..max` line included the six spare anchor-area blocks
   (2..7, erase count 1) and open/log blocks, which wear levelling skips by
   design. `ftl_wear_range()` is now the one scan wear levelling and the
