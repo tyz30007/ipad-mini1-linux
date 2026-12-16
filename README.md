@@ -312,6 +312,7 @@ make kmod-arm      # modules for stage4/real-slim  -> build/kmod-arm/ (tree moun
 make vmtest        # KVM bench (root-free)          tests/vmtest.sh N = N power cuts
 make callgraph     # ARM call graph: no recursion + worst-case stack
 make mutate        # mutation testing
+make test-harness  # the power-loss harness's refusals (record + verify order), PC only
 ```
 
 On the iPad (RAM only): copy `build/kmod-arm/*.ko` and `tests/ipad-run.sh` to
@@ -405,7 +406,7 @@ every recorded file must be intact.
 | 2 | 44 s | (record incomplete) | 3,864, 0.31 s | harness fault, see below; 524/524 checkable intact |
 | 4 | 35 s | 660 / 600 | 13,404, 0.76 s | 644/644 intact, e2fsck clean |
 | 5 | 8 min, GC-heavy at 72% full | 8,460 / 8,600 | 14,262, 0.79 s | 616/616 intact, e2fsck clean |
-| 6 | 50 s, `-o discard` | 1,020 / 400 | 8,581, 0.36 s | **FAILED: 600 files lost, see below** |
+| 6 | 50 s, `-o discard` (second attempt; the first, cut at ~30 s, lost its record: see below) | 1,020 / 400 | 8,581, 0.36 s | harness fault: 600 files the first attempt deleted were still listed; every other file intact, e2fsck clean |
 | 7 | (clean-stop dry run, fresh volume: baseline for the image check) | 588 / 0 | - | 588/588 |
 | 8 | 25 min, discard, 133 deletion batches | 26,628 / 26,600 | 17,799, 0.91 s | 620/620 intact, e2fsck clean |
 | 9 | 3 min, discard | 3,684 / 3,600 | 4,398, 0.36 s | 704/704 intact, e2fsck clean |
@@ -417,66 +418,57 @@ every recorded file must be intact.
 | 15 | 8 min, no discard, GC-heavy from 78% full: **retest of round 5** (boot-slot read before verify, as after round 5) | 8,348 / 8,600 | 264, 0.18 s | 603/603 intact, e2fsck clean |
 | 16 | 90 s, discard: **retest of round 6** (started 68 min after verify-15, 59 min of it unplugged on battery) | 1,624 / 1,600 | 4,913, 0.28 s | 627/627 intact, e2fsck clean (backup-loader boot) |
 
-Real power loss on format v1 (kernel #48): **14 rounds, 13 clean** (round 2's
-fault was the harness's), **1 unexplained loss (round 6)**.
+Real power loss on format v1 (kernel #48): **15 real cuts in 14 rounds, no
+file lost by cowftl.** Two harness faults: round 2 (record incomplete; every
+checkable file intact) and round 6 (below).
 
-**Open: round 6 lost acknowledged data.** The 616 files verify-5 had read
-back intact included p5_7845..p5_8444; round 6's first (recorded, acknowledged)
-deletion batch already began at p5_8445, so those 600 (exactly 3 x 200, the
-oldest 600 in creation order) were gone, and nothing in either record deletes
-them. Round 6 reported 67% full at its start where verify-5 left 55%, then
-wrote ~88 MiB before its first >70% deletion trigger: ~600 files' worth of
-space was freed under the writer during its first ~35 s, at a steady 20
-files/s. After round 6 the disk held exactly what round 6's own record says
-(p6_385..1020 + 4 unsynced); e2fsck clean, cowftl's tree/accounting exact.
+**Round 6 was a harness fault, not a loss** (explained 2026-12-16; until then
+it was listed here as an open loss of 600 files). Round 6 ran twice. The
+first attempt started at 12:17:43 on verify-5's boot, 55% full, and was cut
+at 12:18:22 after 668 files synced and **600 deletions in 3 batches the PC
+had acknowledged**. The agent turn that should have handled that cut failed,
+so the cut was never registered. 71 min later the iPad's uptime was taken
+for the same boot (it was the boot after the cut), and round 6 was started
+again with the same command, whose `rm -f round-6.log` erased the first
+attempt's record; the second attempt also numbered its files from `p6_1`
+again. Sources: the session history for 12:14-13:32 and the PC's USB journal
+(disconnect 12:18:22, stock Recovery 12:18:33, Linux 12:19:45). Every oddity
+follows from it:
+- the 600 "lost" files `p5_7845..p5_8444` are exactly the first attempt's 3
+  batches (the writer deletes the oldest 200 at a time), and the second
+  attempt's first deletion began at the next file, `p5_8445`;
+- 55% at verify-5 but 67% at the second start: the first attempt's net
+  writes (about 688 files on disk; verify-31 shows 674 files at 66%);
+- 708 files written before the second attempt's first deletion: it copied
+  over the first attempt's same-named `p6_*` files, so the space it used
+  came back as it went (the "space freed under the writer").
 
-What has been ruled out since (none reproduces it):
-- big replay then clean detach/attach: `ipad-powerloss.sh repro`, 16 cycles of
-  cowftl's `cut_after` at 2,000..12,000 NAND ops on the real NAND (8 with `-o
-  discard`), replays 443..24,789 entries; every cycle all files intact,
-  e2fsck clean, and the whole 174 MiB device bit-identical (per-MiB SHA-256,
-  O_DIRECT) across detach + attach (`build/ipad-raw/pl/repro-*.log`);
-- simulator: `crash_cycle_ipad` / `crash_cycle_tight` (iPad geometry; crash,
-  replay, writes, clean unmount, remount, verify; 37 rounds);
-- the MTD read cache (program and erase invalidate the master eraseblock),
-  the trim path, the boot-route cmdline (loader boot = /boot/cmdline);
-- live: rounds 8..16 log `SCAN` (file count + oldest) every 40 files, 5,041
-  scans all equal to the record; each round's start hashes the whole device
-  and compares with the previous verify (all SAME, including after a
-  backup-loader boot and after 68 min unplugged, where a raw 256 MiB dump of
-  the region was also bit-identical). The harness now aborts a round before
-  mounting if the device changed, leaving the NAND as found, and raw dumps
-  after each verify are kept (`raw-after-verify-*.img`).
+Not checked: the first attempt's own survivors, which the second attempt
+overwrote. Its start found the 16 remaining verify-5 files, and verify-6
+found every other file its record listed (e2fsck clean, tree and accounting
+exact).
 
-Rounds 15-16 replayed the round 5 -> 6 sequence step for step: a no-discard,
-GC-heavy round cut after 8 min (43 deletion batches, like round 5), a read of
-the boot slot (`boot_slot_dump.sh`) before the verify (done after round 5 and
-at no other time), verify, ~70 min idle with the cable out, no raw-NAND read
-in between (a full read refills the MTD read cache, which every round from 8
-had), then the first discard round, cut at ~90 s. Round 16 started with the
-device identical to verify-15, the same 603 files and 57% full (round 6 had
-jumped from 55% to 67% at this point), and its first deletion began with the
-oldest file, `p15_7746`, at file 136 (round 6: at file 708, 600 files late).
-Not reproduced. What still differed from round 6: round 15's reboot came via
-the slot (round 5's via the backup loader), its replay was 264 entries
-(round 5: 14,262), and round 6 was the volume's first discard mount after
-rounds of non-discard history.
+The harness now refuses that sequence at both ends (`make test-harness`, 18
+checks; the old harness fails 11 of them). `pl_drive.py` creates the round
+log exclusively, keeps an append-only `pl-ledger.txt` of every round started
+(a round number is never reused, even if its log is deleted), and refuses
+round N unless verify-(N-1) is newer than round N-1 and passed
+(`PL_FORCE=1` overrides only that last check). `ipad-powerloss.sh write`
+refuses a non-fresh round unless this boot has verified the volume
+(`img.verify` in tmpfs, which any reset empties; exit 6).
 
-The harness now also stops the round at the first missing file, at the mount
-(count vs the last verify's) or at any `SCAN`, with the volume still mounted
-and cowftl loaded, so a recurrence can be inspected before anything else is
-written.
-
-Not yet reproduced together: the exact round-6 gap. The description first
-given here (big replay at the verify after a backup-loader boot, ~1 h idle,
-then the volume's first `-o discard` mount) missed one step, found on
-2026-12-16 from the round logs' `READY` uptime and the PC's USB journal:
-verify-5 ran on a boot that started at 12:11, the iPad was **reset at 12:18**,
-and round 6 ran 71 min into the next boot (cable in, no suspend). Round 6 is
-the only v1 round whose volume was first attached on a fresh boot after a
-verify on an earlier one; rounds 15-16 kept one boot throughout. Round 33
-(below) covers that. Until the cause is found or the instrumented rounds
-catch it, treat round 6 as a real failure.
+Before this was found, the hunt for a cause (none reproduced it, as expected
+with nothing to reproduce): 16 `repro` cycles of cowftl's `cut_after` on the
+real NAND (replays up to 24,789 entries, the device bit-identical across
+detach + attach, `build/ipad-raw/pl/repro-*.log`); the simulator's
+`crash_cycle_ipad` / `crash_cycle_tight`; the MTD read cache, the trim path
+and the boot-route cmdline; `SCAN` lines in every round (5,041 scans in
+rounds 8-16, all equal to the record) and whole-device start checks against
+the previous verify; and rounds 15-16 and 31-34 replaying the round 5 -> 6
+gap (GC-heavy cut, backup-loader boot, boot slot read, big replay, an hour
+idle, a reset, the first discard mount). Those steps stay in the harness:
+it stops a round at the first missing file, at the mount or at any `SCAN`,
+with the volume mounted and cowftl loaded.
 
 **Format v2 (extents, wear levelling under load), kernel #49, 2026-12-16.**
 Same harness on the v2 volume left by NAND run 2; round 17 reformatted it
@@ -506,22 +498,24 @@ dumped as the cut left it (`raw-after-cut-N.img`), and again after the verify.
 | 31 | plain, 64 (module 14e41d8) | clean stop at 35 s, fresh ext4 | 0 | 672 / 0 | 0, 0.08 s | 672/672 intact, e2fsck clean |
 | 32 | plain, 64: round 5's role | 8.9 min, GC-heavy from 66% (44 batches) | 0 | 8,732 / 8,800 | 11,819, 1.02 s (backup-loader boot, boot slot read first, no raw dump) | 606/606 intact, e2fsck clean |
 | 33 | discard, 64: **round 6's role**, the fresh ext4's first discard mount | 105 s | 0 | 1,792 / 1,800 | 4,444, 0.31 s | 602/602 intact, e2fsck clean |
+| 34 | plain, 64: round 5's role again | 10.3 min, GC-heavy from 57% (50 batches) | 0 | 10,024 / 10,000 | 3,064, 0.38 s (backup-loader boot, boot slot read first, no raw dump) | 626/626 intact, e2fsck clean |
 
-Rounds 31-33 retest round 6 with the module from commit 14e41d8 (same v2
-format). The gap between verify-32 and round 33 had: an 83-min idle on the
-verify's boot, which `p105-standby` spent in s2idle (it suspends an unplugged
-iPad when the screen idles; v1's idle hours were never suspended: their
-`KMSG` timestamps equal the `READY` uptime), a hard reset when the owner's
-DFU combo woke and then reset it, and 37 min idle with the cable in on the
-fresh slot boot. Round 33's start was the volume's first attach on that boot:
-`IMG SAME` against verify-32, 610 files and 59% as verify-32 left them, and the
-first deletion began with the oldest file `p32_8127` (round 6: 55% -> 67% and
-600 files late). Not reproduced. Still not the same as round 6: there the
-fresh boot came via the backup loader and idled 71 min before the attach.
-Erase counts after round 33: closed blocks 143..151 (spread 8).
+Rounds 31-34 retested round 6 with the module from commit 14e41d8 (same v2
+format) before round 6 was explained. Round 32 was round 5's GC-heavy cut,
+rebooted via the backup loader; the gap to round 33 then had an 83-min idle
+on the verify's boot, which `p105-standby` spent in s2idle (it suspends an
+unplugged iPad once its screen idles; v1's idle hours were never suspended:
+their `KMSG` timestamps equal the `READY` uptime), a hard reset when the
+owner's DFU combo woke and then reset it, and 37 min idle with the cable in.
+Round 33's start was the volume's first attach on that boot: `IMG SAME`
+against verify-32, 610 files and 59% as verify-32 left them, the first
+deletion at the oldest file. Round 34 repeated round 5's role, and while it
+was being verified the session history showed what round 6 really was, so
+the retest stopped there. Erase counts after round 34: closed blocks
+152..161 (spread 9).
 
-v2: **14 real cuts, 14 clean**, plus three clean stops; 0 synced files lost
-(166,348 files synced over the series). Every round started with `IMG SAME`
+v2: **15 real cuts, 15 clean**, plus three clean stops; 0 synced files lost
+(176,372 files synced over the series). Every round started with `IMG SAME`
 against the previous verify. After the verifies with more files on disk than
 synced (rounds 20, 21, 22, 23, 28, 30), a read-only listing (`ro,noload`,
 checked by the next round's `IMG SAME`) found only the 4 files written after
@@ -534,8 +528,7 @@ boot counter/log (`/var/lib/p105-boots`, now 81) differ from the morning's
 hashes. Wear levelling on the 120 data/node blocks (EC table read from the
 dumps): spread 35 before round 21, 7 after round 22 (limit 8), 3 after round
 23, 2 between closed blocks after round 24 (limit 2); final erase counts
-131..141. Round 6 is **not** reproduced and stays open, so this is still not
-a power-loss-safety claim.
+131..141. Round 6 was later found to be a harness fault (v1 section above).
 
 Found in this series, fixed afterwards in the simulator (TDD, see the tests
 `wear_range`, `wear_idle_stream`, `ec_after_crash`, `ec_anchor`,
@@ -590,8 +583,8 @@ not have: the iPad's driver stack (`apple_mtd`, its read cache, `apple_ppn`)
 and a real reset of the SoC and NAND. Its first run also found a harness bug:
 busybox's `sync -f` ignores `syncfs()` errors, so after a cut the writer
 could still record files as SYNCED. The writer now fsyncs each new file and
-the directory (busybox `sync FILE...`), which reports errors. This cannot
-explain round 6: the files it lost had been read back intact by verify-5.
+the directory (busybox `sync FILE...`), which reports errors. (Round 6 was
+a different harness fault, see the v1 section.)
 
 Rounds 0 and 3 were clean-stop dry runs of the harness (512/512, 580/580).
 Every round: tree and accounting exact, no UBI/UBIFS error on the root (it

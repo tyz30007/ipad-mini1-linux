@@ -40,7 +40,7 @@ KDIR   ?= /lib/modules/$(shell uname -r)/build
 ARMKDIR ?= $(HOME)/ipad-mini1/stage4/real-slim
 IMAGE  ?= cascadia-build
 
-.PHONY: all test test-arm bench kmod kmod-arm vmtest callgraph mutate mtd-utils clean
+.PHONY: all test test-arm bench kmod kmod-arm vmtest callgraph mutate test-harness mtd-utils clean
 
 all: $(BUILD)/ftl_test
 
@@ -120,6 +120,10 @@ callgraph:
 # Re-introduce known bugs one at a time; the suite must catch every one.
 mutate:
 	./tests/mutate.py
+
+# The power-loss harness's own refusals (PC only, no iPad).
+test-harness:
+	./tests/pl_harness_test.sh
 
 clean:
 	rm -rf $(BUILD)

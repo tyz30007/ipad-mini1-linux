@@ -15,7 +15,7 @@
 # a hard reset of the SoC, the NAND may be mid-program). Nothing is written to
 # the UBI root: scratch lives in /tmp, the record on the PC.
 K=$(cd "$(dirname "$0")" && pwd)
-D=/tmp/pl
+D=${PL_DIR:-/tmp/pl}
 DBG=/sys/kernel/debug/cowftl
 MNT=$D/mnt
 mkdir -p $D $MNT
@@ -55,6 +55,15 @@ imgcmp() {
 case $1 in
 write)
     R=$2
+    # A round may only mount a volume this boot has verified: verify leaves
+    # img.verify in tmpfs, which a reset empties. Round 6 (2026-12-15) was
+    # restarted after a cut nobody had verified, and the restart erased the
+    # cut round's record. To go on from a verify on an earlier boot, copy
+    # that verify's img.verify, verify.count and verify.pct back into $D.
+    if [ "$3" != fresh ] && [ ! -s $D/img.verify ]; then
+        echo "REFUSED: no verify on this boot ($D/img.verify missing): run verify first"
+        exit 6
+    fi
     grep -q '"apple-nand-raw"$' /proc/mtd || { echo "ERR no apple-nand-raw"; exit 1; }
     grep -q '^cowftl ' /proc/modules || load mtd=apple-nand-raw || { echo "ERR load"; exit 1; }
     echo "LOADED $(st)"
