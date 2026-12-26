@@ -15,7 +15,12 @@
 #   - the layout has no legacy v1 header at eb0 (with a ~9.4 MiB slot, any
 #     bad block among the six forces the v2-only inline layout). The stage1
 #     in Pico firmware older than 2026-12-13 reads only v1 headers. After
-#     reflashing the Pico, allow it with P105_ALLOW_NO_V1=1.
+#     reflashing the Pico, allow it with P105_ALLOW_NO_V1=1;
+#   - the set splits the flash differently from the running kernel
+#     (apple_ftl.mtd_raw= in its cmdline). Started with too small a number, UBI
+#     takes the blocks behind its own part for free ones and erases them, and
+#     cowftl's volume with them. When the flash is about to be split anew,
+#     allow it with P105_ALLOW_OTHER_SPLIT=1.
 #
 # Exit status: 0 = new slot written and verified bit-exact; 1 = failed or
 # refused (the last lines say what stage1 will boot now); 129/130/143 =
@@ -183,6 +188,22 @@ if [ "${V1_HDR:-0}" != 1 ] && [ "${P105_ALLOW_NO_V1:-0}" != 1 ]; then
     echo "reads ONLY v1 headers, so that Pico could not boot this slot. Reflash the Pico" >&2
     echo "with the new p105_unified_m1n1*.uf2 first, then re-run with P105_ALLOW_NO_V1=1." >&2
     exit 1
+fi
+
+if [ -r "$SYS_FTL/mtd_raw" ]; then
+    raw_now=$(cat "$SYS_FTL/mtd_raw")
+    raw_set=0
+    set -f
+    for w in $(cat /boot/cmdline); do
+        case "$w" in apple_ftl.mtd_raw=*) raw_set=${w#*=} ;; esac
+    done
+    set +f
+    if [ "$raw_set" != "$raw_now" ] && [ "${P105_ALLOW_OTHER_SPLIT:-0}" != 1 ]; then
+        echo "ERROR: refusing to write: this set leaves the last $raw_set blocks of the flash to cowftl" >&2
+        echo "(apple_ftl.mtd_raw), the running kernel $raw_now. UBI would erase what lies behind its own" >&2
+        echo "part. Put the right number into the set's cmdline." >&2
+        exit 1
+    fi
 fi
 
 erase_eb() {

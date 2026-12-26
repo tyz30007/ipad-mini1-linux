@@ -53,6 +53,10 @@ Expected results (next boot = what the NEW stage1 does with the resulting NAND):
   wrong-erasesize              1     refused before erase                      B
   nomap-ok                     0     OK                                        A
   nomap-1bad                   1     refused before erase                      B
+  split-same                   0     OK                                        A
+  split-old-set, -none-in-set,
+  split-too-big                1     "refusing ... mtd_raw" (0 ops)            B
+  split-allowed                0     (P105_ALLOW_OTHER_SPLIT=1) OK             A
 Every run that is not a power cut must also leave mtd_reserved=0 and an empty /tmp, and a
 power cut at ANY op must leave NAND that the new stage1 either boots or refuses with the
 "BOOT SLOT UNUSABLE" + DFU instructions screen (never a crash, never a foreign kernel).
@@ -299,6 +303,12 @@ SCENARIOS += [
     dict(name="wrong-erasesize", esz=131072, exit=1, boot="B", ops=0, msg=[r"unexpected erasesize"]),
     dict(name="nomap-ok", mapt=None, exit=0, boot="A"),
     dict(name="nomap-1bad", mapt=None, bad=(3,), exit=1, boot="B", ops=0, msg=[r"mtd_reserved_map unavailable"]),
+    dict(name="split-same", raw=3584, args="apple_ftl.mtd_raw=3584 quiet *", exit=0, boot="A", msg=[r"OK: "]),
+    dict(name="split-old-set", raw=3584, args="apple_ftl.mtd_raw=128", exit=1, boot="B", ops=0,
+         msg=[r"refusing to write: this set leaves the last 128 blocks", r"the running kernel 3584", r"no NAND block was erased"]),
+    dict(name="split-none-in-set", raw=128, exit=1, boot="B", ops=0, msg=[r"leaves the last 0 blocks"]),
+    dict(name="split-too-big", raw=128, args="apple_ftl.mtd_raw=1284", exit=1, boot="B", ops=0, msg=[r"last 1284 blocks"]),
+    dict(name="split-allowed", raw=128, args="apple_ftl.mtd_raw=3584", env={"P105_ALLOW_OTHER_SPLIT": "1"}, exit=0, boot="A"),
 ]
 
 
@@ -404,7 +414,7 @@ class Env:
 
 
 def run_updater(E, name, init_img, boot_dir, script, faults="", bad=(), mapt=MAP_OK, size=12582912,
-                esz=EB, hold_lock=False, env=None):
+                esz=EB, hold_lock=False, env=None, raw=None, args=None):
     R = E.work / "runs" / name
     shutil.rmtree(R, ignore_errors=True)
     for d in ("sys/module/apple_ftl/parameters", "sys/class/mtd/mtd0", "sys/class/mtd/mtd1", "tmp",
@@ -412,6 +422,14 @@ def run_updater(E, name, init_img, boot_dir, script, faults="", bad=(), mapt=MAP
         (R / d).mkdir(parents=True, exist_ok=True)
     P = R / "sys/module/apple_ftl/parameters"
     (P / "mtd_reserved").write_text("0\n")
+    if raw is not None:     # how the running kernel splits the flash; older kernels don't
+        (P / "mtd_raw").write_text(f"{raw}\n")
+    if args is not None:
+        (R / "boot").mkdir()
+        for f in boot_dir.iterdir():
+            shutil.copy(f, R / "boot" / f.name)
+        (R / "boot/cmdline").write_text((boot_dir / "cmdline").read_text().strip() + f" {args}\n")
+        boot_dir = R / "boot"
     if mapt is not None:
         (P / "mtd_reserved_map").write_text(mapt)
     (R / "sys/class/mtd/mtd0/name").write_text("apple-nand\n")
@@ -467,7 +485,7 @@ def check(E, s, script):
             return name, None, [f"(skipped: git history for {s['script']} not available)"]
         scr = E.work / f"update-boot-slot.{s['script']}.sh"
         scr.write_bytes(data)
-    kw = {k: s[k] for k in ("faults", "bad", "mapt", "esz", "hold_lock", "env") if k in s}
+    kw = {k: s[k] for k in ("faults", "bad", "mapt", "esz", "hold_lock", "env", "raw", "args") if k in s}
     r = run_updater(E, name, E.prev_img, E.boot_a, scr, **kw)
     errs = []
     exp = s["exit"]
